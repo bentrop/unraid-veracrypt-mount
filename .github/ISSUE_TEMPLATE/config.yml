@@ -1,1 +1,5 @@
 blank_issues_enabled: true
+contact_links:
+  - name: Questions and help
+    url: https://forums.unraid.net/topic/201479-plugin-veracrypt-mount-unlock-and-mount-veracrypt-and-truecrypt-volumes-on-unraid/
+    about: Ask in the support thread on the Unraid forum.

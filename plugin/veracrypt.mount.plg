@@ -18,10 +18,13 @@ Bergware): one Slackware package, installed with upgradepkg and removed with
 removepkg, so every file it brings is also taken away again.
 -->
 <PLUGIN name="&name;" author="&author;" version="&version;" launch="&launch;"
-        pluginURL="&pluginURL;" support="&gitURL;/issues" icon="veracrypt.mount.png" min="7.4.0">
+        pluginURL="&pluginURL;" support="https://forums.unraid.net/topic/201479-plugin-veracrypt-mount-unlock-and-mount-veracrypt-and-truecrypt-volumes-on-unraid/" icon="veracrypt.mount.png" min="7.4.0">
 
 <CHANGES>
 ##VeraCrypt Mount
+
+###2026.11.30a
+- "Support" on the Plugins page now opens the forum support thread.
 
 ###2026.11.30
 - First public release (beta). Mount VeraCrypt and TrueCrypt volumes with the cryptsetup Unraid already has: password, PIM, keyfiles, hidden volumes; FAT, exFAT, NTFS, ext4, XFS and Btrfs inside.

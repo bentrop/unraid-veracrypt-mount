@@ -3,5 +3,5 @@
   <Profile>VeraCrypt Mount: an Unraid plugin that unlocks and mounts VeraCrypt and TrueCrypt volumes with the cryptsetup Unraid already includes, with per-user SMB shares and dependent Docker containers.</Profile>
   <Icon>https://raw.githubusercontent.com/bentrop/unraid-veracrypt-mount/main/src/usr/local/emhttp/plugins/veracrypt.mount/images/veracrypt.mount.png</Icon>
   <WebPage>https://github.com/bentrop/unraid-veracrypt-mount</WebPage>
-  <!-- <Forum>the Unraid forum support thread, once it exists</Forum> -->
+  <Forum>https://forums.unraid.net/topic/201479-plugin-veracrypt-mount-unlock-and-mount-veracrypt-and-truecrypt-volumes-on-unraid/</Forum>
 </CommunityApplications>

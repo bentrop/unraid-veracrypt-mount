@@ -155,8 +155,8 @@ again.
 - **Hidden volumes:** a saved volume records that its file holds a hidden volume. Use
   **Mount a file once** if nobody should be able to tell.
 
-Found a security problem? Please report it privately, as described in
-[`SECURITY.md`](SECURITY.md).
+Questions and problems: the [support thread on the Unraid forum](https://forums.unraid.net/topic/201479-plugin-veracrypt-mount-unlock-and-mount-veracrypt-and-truecrypt-volumes-on-unraid/). Found a security
+problem? Please report it privately, as described in [`SECURITY.md`](SECURITY.md).
 
 ## How it was made
 
