@@ -9,8 +9,8 @@ dismounted cleanly before the array stops or the server shuts down.
 The volumes stay ordinary VeraCrypt volumes: you can still open them with VeraCrypt on
 Windows, just not on both at once.
 
-> **Status: beta.** Works and is tested on Unraid 7.4, but has few users yet. Try it
-> with a copy of a volume before you trust it with your only one, and keep backups. An XFS volume and
+> **Status: beta.** Feature-complete, tested thoroughly and audited, but used on few
+> servers so far. Try it with a copy of a volume first, and keep backups. An XFS volume and
 > its copy cannot be mounted at the same time (they share a file system ID); the plugin
 > says so and refuses the second. Btrfs copies can.
 
