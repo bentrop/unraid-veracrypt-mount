@@ -57,8 +57,16 @@ $vcm_display = $GLOBALS['display'] ?? [];
         <label class="vcm-check vcm-once-only"><input type="checkbox" id="vcm-read-only"> Read-only</label>
         <label class="vcm-check vcm-once-only"><input type="checkbox" id="vcm-hidden"> Open the hidden volume inside</label>
       </div>
+      <!-- A saved volume's keyfiles and hidden volume, as rows of the form. -->
+      <div id="vcm-keyfile-row" class="vcm-row" hidden>
+        <span class="vcm-grid-label" id="vcm-keyfile-label">Keyfile</span>
+        <div id="vcm-keyfile-list" class="vcm-grid-value"></div>
+      </div>
+      <div id="vcm-hidden-row" class="vcm-row" hidden>
+        <span class="vcm-grid-label">Volume</span>
+        <div class="vcm-grid-value">hidden</div>
+      </div>
     </div>
-    <p id="vcm-keyfile-note" class="vcm-note" hidden></p>
     <p id="vcm-once-note" class="vcm-note">Nothing about this volume is saved or logged.</p>
     <p id="vcm-dialog-http" class="vcm-warning" hidden>Plain HTTP: the password travels unencrypted.</p>
     <!-- Review P1: with "require HTTPS" on, a page opened over plain HTTP offers no

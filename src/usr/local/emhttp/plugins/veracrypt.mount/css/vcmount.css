@@ -16,6 +16,9 @@
 .vcm-warning { border-left: 4px solid #d08a00; background: rgba(208, 138, 0, .12); padding: 8px 12px; margin: 8px 0; }
 .vcm-error { border-left: 4px solid #c0392b; background: rgba(192, 57, 43, .12); padding: 8px 12px; margin: 8px 0; }
 .vcm-note { font-size: .9em; opacity: .7; margin: 4px 0 8px; }
+/* The mount dialog's read-only rows (keyfiles, hidden volume): label as the
+   fields' labels, value left-aligned, a long path may break anywhere. */
+.vcm-box .vcm-grid-value { text-align: left; word-break: break-all; line-height: 1.5; }
 
 /* The mount dialog. */
 .vcm-modal { position: fixed; inset: 0; background: rgba(0, 0, 0, .5); z-index: 10000;
@@ -221,3 +224,9 @@ table.vcm-manage td.vcm-actions input[type=button] { width: calc(50% - 6px); min
 .vcm-info { cursor: pointer; }
 /* On the Volumes tab the drive icon sits in the icon strip after the lock. */
 .vcm-vol-icons .vcm-info .icon { margin: 0 2px 0 4px; }
+
+/* Reordering the Volumes tab while Unraid's lock is open. */
+#vcm-rows.vcm-unlocked tr.vcm-sortable { cursor: move; }
+#vcm-rows i.vcm-mover { display: none; margin-right: 6px; }
+#vcm-rows.vcm-unlocked i.vcm-mover { display: inline-block; }
+#vcm-rows tr.ui-sortable-helper { display: table; background: var(--background-color, #fff); }

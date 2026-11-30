@@ -25,6 +25,7 @@
     var httpsRequired = null;    // the setting "require HTTPS", from the list; null = not known yet
 
     var lastVolumes = [];        // the list as last shown
+    var dragging = false;        // a row of the Volumes tab is being moved
     var server = null;           // the server's network name and HTTPS port, from the list
     var lastTile = null;         // the tile's list as last drawn, to leave it alone when nothing changed
     var mountTarget = null;      // the volume the dialog is for; null = mount once
@@ -180,6 +181,53 @@
     /** The server's network name for share paths (audit 2026-11-27c B7). */
     function smbName() {
         return ((server && server.name) || window.location.hostname).toUpperCase();
+    }
+
+    /**
+     * Reordering the Volumes tab, unlocked with Unraid's lock in the navigation
+     * bar (the page header says Lock="true"), as on the Docker page. The order
+     * is the saved list's: the tile, the Main page and "Mount all" follow it.
+     */
+    function lockButton() {
+        var nav = $('div.nav-item.LockButton');
+        var unlock = !$.cookie('vcm_lockbutton');
+        if (unlock) {
+            $.cookie('vcm_lockbutton', '1');
+        } else {
+            $.removeCookie('vcm_lockbutton');
+        }
+        nav.find('a').prop('title', unlock ? 'Lock sortable items' : 'Unlock sortable items');
+        nav.find('b').toggleClass('icon-u-lock green-text', !unlock).toggleClass('icon-u-lock-open red-text', unlock);
+        nav.find('span').text(unlock ? 'Lock sortable items' : 'Unlock sortable items');
+        $('#vcm-rows').toggleClass('vcm-unlocked', unlock);
+        if (unlock) {
+            $('#vcm-rows').sortable({
+                items: 'tr.vcm-sortable', axis: 'y', cursor: 'grab', containment: 'parent', delay: 100,
+                opacity: 0.6, helper: 'clone', forcePlaceholderSize: true, cancel: 'input, a, i, .vcm-info',
+                start: function () { dragging = true; },
+                stop: function () { dragging = false; },
+                update: saveOrder
+            });
+        } else if ($('#vcm-rows').sortable('instance')) {
+            $('#vcm-rows').sortable('destroy');
+        }
+    }
+
+    /** Save the order the rows now have; a change elsewhere meanwhile is not overwritten. */
+    function saveOrder() {
+        var names = $('#vcm-rows tr.vcm-sortable').map(function () { return $(this).attr('data-name'); }).get();
+        act({ action: 'config' }).then(function (c) {
+            if (!c.ok) { message('Order not saved', esc(c.error), 'error'); refresh(); return; }
+            var byName = {};
+            c.volumes.forEach(function (x) { byName[x.name] = x; });
+            var volumes = names.filter(function (n) { return byName[n]; }).map(function (n) { return byName[n]; });
+            c.volumes.forEach(function (x) { if (names.indexOf(x.name) < 0) { volumes.push(x); } });
+            return act({ action: 'save-config', revision: c.revision,
+                         config: JSON.stringify({ settings: c.settings, volumes: volumes }) }).then(function (a) {
+                if (!a.ok) { message('Order not saved', esc(a.error || 'The settings could not be saved.'), 'error'); }
+                refresh();
+            });
+        });
     }
 
     /** Used space in percent, kept between 0 and 100 (audit B16). */
@@ -492,8 +540,11 @@
         var title = v.display_name + (v.display_name !== v.name ? ' (' + v.name + ')' : '');
         // The folder and the lock sit beside both lines, centred, outside the
         // text that is cut short with "…", so the lock's help bubble is never cut off.
-        var label = esc(v.display_name) +
-                    (v.saved ? '' : ' <span class="vcm-dim">(not saved)</span>') +
+        // The name opens its settings, as on the tile and the Main page.
+        var label = (v.saved
+                        ? '<a href="#" class="vcm-edit" data-name="' + name + '" title="' + esc(title) + ' settings">'
+                          + esc(v.display_name) + '</a>'
+                        : esc(v.display_name) + ' <span class="vcm-dim">(not saved)</span>') +
                     (v.read_only && mountedNow ? ' <span class="vcm-ro" title="Mounted read-only">ro</span>' : '') +
                     idleHint(v);
         var where = esc(v.file || '?') + ' &rarr; ' + esc(v.mounted_at || v.mount_at || '-');
@@ -509,8 +560,11 @@
         if (v.saved) {
             buttons += '<input type="button" class="vcm-edit" data-name="' + name + '" value="Edit">';
         }
-        return '<tr>' +
-            '<td><div class="vcm-vol"><span class="vcm-vol-icons">' + rowStart(v, '') + infoIcon(v.name) + '</span>' +
+        return '<tr' + (v.saved ? ' class="vcm-sortable" data-name="' + name + '"' : '') + '>' +
+            '<td><div class="vcm-vol"><span class="vcm-vol-icons">'
+                // Docker's up-down arrows, shown only while the lock is open.
+                + (v.saved ? '<i class="fa fa-arrows-v mover orange-text vcm-mover"></i>' : '')
+                + rowStart(v, '') + infoIcon(v.name) + '</span>' +
                 '<div class="vcm-vol-text">' + twoLines(label, where, title) + '</div></div></td>' +
             '<td>' + shareCell(v) + '</td>' +
             '<td>' + (deps.length
@@ -538,6 +592,7 @@
     }
 
     function render(volumes) {
+        if (dragging) { return; }   // a row is being moved; the next refresh draws
         lastVolumes = volumes;
         if ($('#vcm-rows').is('[data-compact]')) { renderCompact(volumes); return; }
         renderDevices(volumes, !$('#vcm-rows').is('[data-main]'));
@@ -775,10 +830,13 @@
         $('#vcm-pim').val('').prop('hidden', once);
         $('#vcm-opts').prop('hidden', blocked || !(once || (v && v.pim)));
         $('#vcm-once-note').prop('hidden', !once || blocked);
-        $('#vcm-keyfile-note').prop('hidden', blocked || !keyfiles.length)
-            .text((keyfiles.length > 1 ? 'Keyfiles: ' : 'Keyfile: ') + keyfiles.join(', ') +
-                  '. Leave the password empty if the volume has none.' +
-                  (v && v.hidden ? ' Opens the hidden volume.' : ''));
+        // A saved volume's keyfiles and hidden volume as rows of the form; with
+        // keyfiles, the password field says it may stay empty.
+        $('#vcm-keyfile-row').prop('hidden', blocked || !keyfiles.length);
+        $('#vcm-keyfile-label').text(keyfiles.length > 1 ? 'Keyfiles' : 'Keyfile');
+        $('#vcm-keyfile-list').html(keyfiles.map(function (k) { return '<div>' + esc(k) + '</div>'; }).join(''));
+        $('#vcm-hidden-row').prop('hidden', blocked || once || !(v && v.hidden));
+        $('#vcm-password').attr('placeholder', keyfiles.length ? 'leave empty if the volume has none' : '');
         $('#vcm-mount-error').prop('hidden', true).text('');
         $('#vcm-dialog-http').prop('hidden', !overHttp || blocked);
         $('#vcm-dialog-https').prop('hidden', !blocked);
@@ -1841,7 +1899,7 @@
         $('#vcm-rows').on('keydown', 'i[role=button]', function (e) {
             if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $(this).trigger('click'); }
         });
-        $('#vcm-rows').on('click', '.vcm-edit', function () { openEdit($(this).attr('data-name')); });
+        $('#vcm-rows').on('click', '.vcm-edit', function (e) { e.preventDefault(); openEdit($(this).attr('data-name')); });
         $('#vcm-rows').on('click', '.vcm-info', function (e) { e.preventDefault(); showInfo($(this).attr('data-name'), this); });
         $('#vcm-add').on('click', function () { openEdit(''); });
         $('#vcm-mount-all').on('click', function () { mountAll(this); });
@@ -1949,6 +2007,12 @@
         $('#e-done').on('click', function () { if (dirty) { openEdit(editing); } else { done(); } });
         $(document).on('click', '.vcm-crumb-back', function (e) { e.preventDefault(); done(); });
         $('#e-remove').on('click', remove);
+
+        // Reordering, behind Unraid's lock in the navigation bar (Volumes tab only).
+        if ($('#vcm-edit').length && $('div.nav-item.LockButton').length && typeof window.LockButton !== 'function') {
+            window.LockButton = lockButton;
+            if ($.cookie('vcm_lockbutton')) { $.removeCookie('vcm_lockbutton'); lockButton(); }
+        }
 
         // A link such as the Dashboard tile's can ask for one volume's Edit screen.
         var wanted = new URLSearchParams(window.location.search).get('edit');
