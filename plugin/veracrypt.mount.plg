@@ -2,7 +2,7 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "veracrypt.mount">
 <!ENTITY author    "bentrop">
-<!ENTITY version   "2026.11.30">
+<!ENTITY version   "2026.11.30a">
 <!ENTITY sha256    "6cc6eaff7961ec427fb53ac9cfa4c5853d2b60fadf3b3e76eb030a542bb6e81f">
 <!ENTITY launch    "Settings/VeraCryptMount">
 <!ENTITY gitURL    "https://github.com/bentrop/unraid-veracrypt-mount">
