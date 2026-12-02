@@ -2,6 +2,7 @@
 <Plugin>
   <Name>VeraCrypt Mount</Name>
   <PluginURL>https://raw.githubusercontent.com/bentrop/unraid-veracrypt-mount/main/plugin/veracrypt.mount.plg</PluginURL>
+  <PluginAuthor>bentrop</PluginAuthor>
   <Support>https://forums.unraid.net/topic/201479-plugin-veracrypt-mount-unlock-and-mount-veracrypt-and-truecrypt-volumes-on-unraid/</Support>
   <Project>https://github.com/bentrop/unraid-veracrypt-mount</Project>
   <Icon>https://raw.githubusercontent.com/bentrop/unraid-veracrypt-mount/main/src/usr/local/emhttp/plugins/veracrypt.mount/images/veracrypt.mount.png</Icon>
