@@ -34,7 +34,7 @@ start_all() {
     while :; do
         left=$((BUDGET - SECONDS))
         [ "$left" -gt 0 ] || break
-        timeout "$left" "$VCMOUNT" start-dependents --all --within "$left" < /dev/null > /dev/null 2>&1
+        timeout -k 15 "$left" "$VCMOUNT" start-dependents --all --within "$left" < /dev/null > /dev/null 2>&1
         code=$?
         # Code 6: another vcmount action is still running. Wait and try again.
         [ "$code" -eq 6 ] || break

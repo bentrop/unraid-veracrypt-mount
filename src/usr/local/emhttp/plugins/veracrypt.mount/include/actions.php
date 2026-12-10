@@ -26,8 +26,8 @@ const VCM_MAX_KEYFILES = 8;
 // Seconds the engine may take. It stops cryptsetup itself after 180.
 const VCM_TIMEOUT = 300;
 // Seconds between asking a timed-out engine to stop and ending it (as the
-// engine's own KILL_GRACE for the programs it starts).
-const VCM_KILL_GRACE = 5;
+// engine's own KILL_GRACE for the programs it starts, plus a little).
+const VCM_KILL_GRACE = 8;
 
 // The longest password accepted, in bytes: VeraCrypt's own limit
 // (review H7, audit B13), so a longer one gets a clear message instead of "wrong password".

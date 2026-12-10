@@ -910,11 +910,19 @@ function run_watched(array $command, int $timeout, $stdin, bool $show_errors,
 function end_child($process, bool $group, int $signal): void
 {
     $pid = proc_get_status($process)['pid'];
+    if (!is_int($pid) || $pid <= 1) {
+        return;   // never a signal to "group 0" (ourselves) or "-1" (everything)
+    }
+    $sent = false;
     if ($group && function_exists('posix_kill')) {
-        @posix_kill(-$pid, $signal);
+        $sent = @posix_kill(-$pid, $signal);
     } elseif ($group) {
-        @proc_close(proc_open([program('kill'), '-s', (string) $signal, '--', "-$pid"], [], $unused));
-    } else {
+        $quiet = [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']];
+        $kill = @proc_open([program('kill'), '-s', (string) $signal, '--', "-$pid"], $quiet, $unused);
+        $sent = is_resource($kill) && proc_close($kill) === 0;
+    }
+    if (!$sent) {
+        // Not a group, or setsid has not made it one yet: the child itself.
         proc_terminate($process, $signal);
     }
 }
@@ -1254,11 +1262,11 @@ function cm_command(string $project, string $folder, string $action): array
         }
         return $value;
     };
-    if (($data['stackPath'] ?? $folder) !== $folder) {
+    if (!in_array($data['stackPath'] ?? $folder, [$folder, "$folder/"], true)) {
         throw $bad();
     }
     $command = [program('bash'), CM_DIR . '/scripts/compose.sh', '-c', $action, '-p', $project];
-    if (($data['useDefaultFileDiscovery'] ?? false) === true && (string) ($data['projectDirectory'] ?? '') !== '') {
+    if (($data['useDefaultFileDiscovery'] ?? false) === true && ($data['projectDirectory'] ?? '') !== '' && $data['projectDirectory'] !== null) {
         array_push($command, '-w', $path($data['projectDirectory'], true));
     } else {
         $files = $list($data['composeFiles'] ?? null);
@@ -1346,7 +1354,9 @@ function stack_start(string $project): ?string
     if ($r['gave_way']) {
         return 'Docker or the array is being stopped';
     }
-    if ($wait > 0 && stack_state(stack_containers($project)) === 'running') {
+    $now = stack_containers($project) ?? [];
+    if ($wait > 0 && $r['timed_out'] === false && $now !== []
+        && array_filter($now, fn($s) => $s !== 'running') === [] && str_contains($r['err'] . $r['out'], 'health')) {
         return "it started, but was not healthy within $wait seconds";
     }
     if ($r['timed_out']) {
@@ -1381,7 +1391,8 @@ function stack_stop(string $project, int $grace): ?string
         }
     }
     $rest = max(1, $grace - (int) (microtime(true) - $begin));
-    $r = run($command ?? $generic($rest), $rest, group: true);
+    // docker compose stop -t ends what is left by itself: a few seconds more for that.
+    $r = run($command ?? $generic($rest), $command !== null ? $rest : $rest + 5, group: true);
     $left = active_containers(stack_containers($project));
     $rest = $grace - (int) ceil(microtime(true) - $begin);
     if ($left !== [] && $command !== null && !$r['timed_out'] && $rest >= 1) {
@@ -1446,6 +1457,9 @@ function start_dependents(string $volume, array $dependents): array
         $reason = null;
         if (!docker_ready()) {
             $reason = 'the Docker service is not running';
+        } elseif (out_of_time(10)) {
+            // The time limit (--within) is nearly used up (audit 2026-12-10b N3).
+            $reason = 'there was no time left to start it';
         } elseif ($dependent['kind'] === 'stack') {
             $reason = stack_start($dependent['stack']);
         } else {
@@ -1454,7 +1468,7 @@ function start_dependents(string $volume, array $dependents): array
             if ($running === null) {
                 $reason = 'there is no container with this name';
             } elseif (!$running) {
-                $r = run([program('docker'), 'start', $container], TOOL_TIMEOUT);
+                $r = run([program('docker'), 'start', $container], fitting(TOOL_TIMEOUT, 5), give_way: true);
                 if ($r['code'] !== 0) {
                     $reason = $r['timed_out'] ? 'starting it took too long' : trim($r['err']);
                 }
@@ -1463,7 +1477,7 @@ function start_dependents(string $volume, array $dependents): array
         if ($reason !== null) {
             $failed[] = dep_ref($dependent) + ['reason' => $reason];
             log_event('dependent ' . dep_text($dependent) . " of \"$volume\" could not be started", true);
-        } elseif ($dependent['delay'] > 0 && $i < $last && !pause($dependent['delay'])) {
+        } elseif ($dependent['delay'] > 0 && $i < $last && !pause(fitting($dependent['delay'], 10))) {
             break;
         }
     }
