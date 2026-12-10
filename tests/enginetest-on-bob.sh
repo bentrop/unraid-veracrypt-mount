@@ -103,7 +103,7 @@ finish() {
         wait "$holder" 2> /dev/null
         echo "stopped the test's own sleep (process $holder)"
     fi
-    for c in $TEST_CONTAINERS; do
+    for c in $TEST_CONTAINERS $CRASH_CONTAINER; do
         if container_exists "$c"; then
             docker rm -f "$c" > /dev/null
             echo "removed the throwaway container $c"
@@ -169,6 +169,8 @@ fi
 CM_STACK="$CM_ROOT/vcm-test"
 PLAIN_DIR="$DIR/plain"
 STACK_CONTAINERS="vcm-test-calm-1 vcm-test-stubborn-1 vcm-test-plain-a-1 vcm-test-plain-b-1"
+# A crash-looping container carrying the plain stack's label (audit 2026-12-10 B2).
+CRASH_CONTAINER=vcm-test-plain-crash
 started_at() { docker inspect --type container --format '{{.State.StartedAt}}' "$1" 2> /dev/null; }
 case "$case" in stacks|stacks-down) ALL_NAMES="$ALL_NAMES stack-test" ;; esac
 
@@ -188,7 +190,7 @@ if [ -e "$BLOCKER" ]; then
     echo "Stopped: $BLOCKER already exists. Nothing was done."
     exit 1
 fi
-for c in $TEST_CONTAINERS vcm-test-missing $STACK_CONTAINERS; do
+for c in $TEST_CONTAINERS vcm-test-missing $STACK_CONTAINERS $CRASH_CONTAINER; do
     if container_exists "$c"; then
         echo "Stopped: a container named $c already exists. Nothing was done."
         exit 1
@@ -513,6 +515,14 @@ EOF
         vc check < /dev/null
         check_not "vcm-test-calm-1 was stopped" running vcm-test-calm-1
         check_not "vcm-test-stubborn-1 was stopped" running vcm-test-stubborn-1
+
+        step "A crash-looping container of the plain stack while locked; the minute check stops it"
+        check "crash-looping container started" docker run -d --name "$CRASH_CONTAINER"             --label com.docker.compose.project=vcm-test-plain --restart always --network none             "$IMAGE" sh -c 'sleep 1; exit 1'
+        sleep 4
+        echo "its state: $(docker inspect --format '{{.State.Status}}' "$CRASH_CONTAINER")"
+        vc check < /dev/null
+        check_not "the crash-looping container was stopped" running "$CRASH_CONTAINER"
+        echo "its state now: $(docker inspect --format '{{.State.Status}}' "$CRASH_CONTAINER")"
     fi
     ;;
 

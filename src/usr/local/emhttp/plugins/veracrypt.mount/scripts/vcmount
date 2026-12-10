@@ -126,6 +126,8 @@ Usage:
   vcmount stop-dependents --all              stop the dependents of every mounted volume
       With --within <seconds> (also for dismount --all) the work is fitted
       into that time: shorter grace periods, and what does not fit is left.
+      With mount and start-dependents, --within caps how long a Compose
+      stack is waited for until healthy.
   vcmount start-dependents --all             start the dependents of every mounted volume
   vcmount cancel-unlock                      stop a mount that is still checking the password
   vcmount repair-shares                      make the SMB shares match the mounted volumes
@@ -764,9 +766,14 @@ function program(string $name): string
  *
  * $stdin: what the program gets as standard input. Default: nothing.
  * $show_errors: let the program write its error messages straight to the user.
+ * $group: start it as a process group of its own and end the whole group, so
+ *   no program it started is left behind (compose.sh and the docker compose
+ *   below it, which holds Compose Manager's stack lock; audit 2026-12-10 S3).
+ * $give_way: end it as soon as stop_requested() (audit 2026-12-10 S2).
  */
 function run(array $command, int $timeout, $stdin = null, bool $show_errors = false,
-             bool $cancellable = false, ?string $cancel_token = null): array
+             bool $cancellable = false, ?string $cancel_token = null,
+             bool $group = false, bool $give_way = false): array
 {
     // Ctrl+C, a closed terminal or a stop signal also reach cryptsetup, which
     // ignores them until its key derivation ends. Catch them here instead and
@@ -787,7 +794,8 @@ function run(array $command, int $timeout, $stdin = null, bool $show_errors = fa
         }
     }
     try {
-        return run_watched($command, $timeout, $stdin, $show_errors, $cancellable, $stop, $cancel_token);
+        return run_watched($command, $timeout, $stdin, $show_errors, $cancellable, $stop, $cancel_token,
+                           $group, $give_way);
     } finally {
         foreach ($previous as $signal => $handler) {
             pcntl_signal($signal, $handler);
@@ -797,8 +805,14 @@ function run(array $command, int $timeout, $stdin = null, bool $show_errors = fa
 
 /** The body of run(); $stop is set by run()'s signal handlers. */
 function run_watched(array $command, int $timeout, $stdin, bool $show_errors,
-                     bool $cancellable, bool &$stop, ?string $cancel_token): array
+                     bool $cancellable, bool &$stop, ?string $cancel_token,
+                     bool $group = false, bool $give_way = false): array
 {
+    if ($group) {
+        // setsid makes the program the leader of a new process group whose
+        // number is its own process number.
+        $command = array_merge([program('setsid')], $command);
+    }
     $spec = [
         0 => $stdin ?? ['file', '/dev/null', 'r'],
         1 => ['pipe', 'w'],
@@ -817,12 +831,19 @@ function run_watched(array $command, int $timeout, $stdin, bool $show_errors,
     $deadline = microtime(true) + $timeout;
     $timed_out = false;
     $cancelled = false;
+    $gave_way = false;
+    $poll = $cancellable || $give_way;
 
     while ($open !== []) {
         $left = $deadline - microtime(true);
         if ($left <= 0) {
             $timed_out = true;
-            proc_terminate($process);
+            end_child($process, $group, 15);
+            break;
+        }
+        if ($give_way && stop_requested()) {
+            $gave_way = true;
+            end_child($process, $group, 15);
             break;
         }
         if ($cancellable && ($stop || ($cancel_token !== null && cancel_matches($cancel_token)))) {
@@ -836,7 +857,7 @@ function run_watched(array $command, int $timeout, $stdin, bool $show_errors,
         $read = array_values($open);
         $write = null;
         $except = null;
-        $ready = $cancellable
+        $ready = $poll
             ? @stream_select($read, $write, $except, 0, (int) min($left * 1e6, CANCEL_POLL))
             : @stream_select($read, $write, $except, (int) ceil($left));
         if ($ready === false) {
@@ -860,26 +881,42 @@ function run_watched(array $command, int $timeout, $stdin, bool $show_errors,
     foreach ($open as $pipe) {
         fclose($pipe);
     }
-    if ($timed_out) {
+    if ($timed_out || $gave_way) {
         // cryptsetup notices SIGTERM only after its current key derivation,
         // which with a large PIM takes hours. After a short wait, end it.
         $until = microtime(true) + KILL_GRACE;
         while (proc_get_status($process)['running'] && microtime(true) < $until) {
             usleep(100000);
         }
-        if (proc_get_status($process)['running']) {
-            proc_terminate($process, 9);
+        if ($group || proc_get_status($process)['running']) {
+            // A group: also what its leader left behind. The leader is not
+            // collected yet, so the group number cannot belong to others.
+            end_child($process, $group, 9);
         }
     }
     $code = proc_close($process);
 
     return [
-        'code' => ($timed_out || $cancelled) ? -1 : $code,
+        'code' => ($timed_out || $cancelled || $gave_way) ? -1 : $code,
         'out' => $text[1],
         'err' => $text[2],
         'timed_out' => $timed_out,
         'cancelled' => $cancelled,
+        'gave_way' => $gave_way,
     ];
+}
+
+/** Send a signal to a child of run(), or to its whole process group. */
+function end_child($process, bool $group, int $signal): void
+{
+    $pid = proc_get_status($process)['pid'];
+    if ($group && function_exists('posix_kill')) {
+        @posix_kill(-$pid, $signal);
+    } elseif ($group) {
+        @proc_close(proc_open([program('kill'), '-s', (string) $signal, '--', "-$pid"], [], $unused));
+    } else {
+        proc_terminate($process, $signal);
+    }
 }
 
 /** Is the Docker service running? Asked once per run. */
@@ -1013,7 +1050,7 @@ function cm_settings(): ?array
                 $all[$key] = $value;
             }
             $root = (string) ($all['PROJECTS_FOLDER'] ?? '');
-            if ($root !== '' && $root[0] === '/' && is_dir($root)) {
+            if ($root !== '' && $root[0] === '/' && is_dir($root) && !is_link(rtrim($root, '/'))) {
                 $all['PROJECTS_FOLDER'] = rtrim($root, '/');
                 $settings = $all;
             }
@@ -1025,32 +1062,85 @@ function cm_settings(): ?array
 /**
  * Compose Manager's stack folders: project name => folder. A folder counts if
  * it holds a compose file (or Compose Manager's "indirect" pointer); its
- * project name is in its project_name file, else the folder's name.
+ * project name is in its project_name file, else the folder's name. Two
+ * folders that name the same project: the one named like it wins; if that
+ * does not settle it, neither (cm_conflicts(); audit 2026-12-10 S1).
  */
 function cm_stacks(): array
 {
-    static $stacks = null;
-    if ($stacks === null) {
-        $stacks = [];
-        $cm = cm_settings();
-        foreach ($cm === null ? [] : (glob($cm['PROJECTS_FOLDER'] . '/*', GLOB_ONLYDIR) ?: []) as $dir) {
-            if (is_link($dir) || (glob("$dir/*compose*.y*ml") ?: []) === [] && !is_file("$dir/indirect")) {
-                continue;
-            }
-            $project = trim((string) @file_get_contents("$dir/project_name"));
-            $project = $project !== '' ? $project : basename($dir);
-            if (preg_match(STACK_PATTERN, $project) && !isset($stacks[$project])) {
-                $stacks[$project] = $dir;
+    return cm_scan()['stacks'];
+}
+
+/** Project names that more than one stack folder claims, with none named like it. */
+function cm_conflicts(): array
+{
+    return cm_scan()['conflicts'];
+}
+
+function cm_scan(): array
+{
+    static $scan = null;
+    if ($scan !== null) {
+        return $scan;
+    }
+    $claims = [];
+    $cm = cm_settings();
+    $root = $cm['PROJECTS_FOLDER'] ?? null;
+    // scandir, not glob: [ ] * ? in a folder name are not wildcards here.
+    foreach ($root === null ? [] : (@scandir($root) ?: []) as $entry) {
+        $dir = "$root/$entry";
+        if ($entry === '.' || $entry === '..' || preg_match('/\A[^-\x00-\x1f\x7f][^\/\x00-\x1f\x7f]{0,254}\z/', $entry) !== 1
+            || is_link($dir) || !is_dir($dir)) {
+            continue;
+        }
+        $has_file = is_file("$dir/indirect");
+        foreach ($has_file ? [] : (@scandir($dir) ?: []) as $file) {
+            if (preg_match('/compose.*\.ya?ml\z/i', $file) === 1 && is_file("$dir/$file")) {
+                $has_file = true;
+                break;
             }
         }
+        if (!$has_file) {
+            continue;
+        }
+        $project = trim((string) small_file("$dir/project_name"));
+        $project = $project !== '' ? $project : $entry;
+        if (preg_match(STACK_PATTERN, $project) === 1) {
+            $claims[$project][] = $dir;
+        }
     }
-    return $stacks;
+    $scan = ['stacks' => [], 'conflicts' => []];
+    foreach ($claims as $project => $dirs) {
+        $named = array_values(array_filter($dirs, fn($d) => basename($d) === (string) $project));
+        if (count($dirs) === 1) {
+            $scan['stacks'][$project] = $dirs[0];
+        } elseif (count($named) === 1) {
+            $scan['stacks'][$project] = $named[0];
+        } else {
+            $scan['conflicts'][] = (string) $project;
+        }
+    }
+    return $scan;
+}
+
+/**
+ * A small settings file of a stack folder, or null: never through a link, never
+ * more than $max bytes, and only a plain file (not a pipe or a device), so a
+ * crafted folder cannot hang or flood the engine (audit 2026-12-10 S1).
+ */
+function small_file(string $path, int $max = 256): ?string
+{
+    if (is_link($path) || !is_file($path)) {
+        return null;
+    }
+    $text = @file_get_contents($path, false, null, 0, $max);
+    return $text === false ? null : $text;
 }
 
 /** A yes/no file of a Compose Manager stack folder, or $default. */
 function cm_flag(string $file, bool $default): bool
 {
-    $raw = strtolower(trim((string) @file_get_contents($file)));
+    $raw = strtolower(trim((string) small_file($file)));
     if (in_array($raw, ['true', '1', 'yes', 'on'], true)) {
         return true;
     }
@@ -1077,7 +1167,18 @@ function stack_containers(string $project): ?array
     return $found;
 }
 
-/** Of these container states: all running, some, none, or there are none. */
+/**
+ * The containers that are active: running, restarting (crash loop) or paused.
+ * All three hold their volume (audit 2026-12-10 B2); docker inspect's
+ * State.Running, used for single containers, is true for all three too.
+ */
+function active_containers(?array $containers): array
+{
+    return array_keys(array_filter($containers ?? [],
+        fn($s) => in_array($s, ['running', 'restarting', 'paused'], true)));
+}
+
+/** Of these container states: all active, some, none, or there are none. */
 function stack_state(?array $containers): ?string
 {
     if ($containers === null) {
@@ -1086,7 +1187,7 @@ function stack_state(?array $containers): ?string
     if ($containers === []) {
         return 'missing';
     }
-    $running = count(array_filter($containers, fn($s) => $s === 'running'));
+    $running = count(active_containers($containers));
     return $running === count($containers) ? 'running' : ($running === 0 ? 'stopped' : 'partly running');
 }
 
@@ -1114,7 +1215,7 @@ function cm_command(string $project, string $folder, string $action): array
 {
     $cm = cm_settings();
     $r = run([program('php'), CM_DIR . '/scripts/compose_args.php', '--compose-root=' . $cm['PROJECTS_FOLDER'],
-              '--project=' . basename($folder), "--action=$action", '--format=json'], TOOL_TIMEOUT);
+              '--project=' . basename($folder), "--action=$action", '--format=json'], fitting(TOOL_TIMEOUT, 1));
     $answer = json_decode(trim($r['out']), true);
     $data = is_array($answer) && ($answer['result'] ?? '') === 'success' ? ($answer['data'] ?? null) : null;
     if (!is_array($data)) {
@@ -1125,35 +1226,81 @@ function cm_command(string $project, string $folder, string $action): array
     if (($data['projectName'] ?? null) !== $project) {
         throw new Fail('Compose Manager names another project for its folder', CODE_DEPENDENT);
     }
+    // Everything else it says is checked before it goes to compose.sh, which
+    // runs as root: plain text, no option in disguise, paths that exist under
+    // /mnt or /boot, the stack's own folder (audit 2026-12-10 S1).
+    $bad = fn() => new Fail('Compose Manager gave a value for this stack that is not safe to use', CODE_DEPENDENT);
+    $text = function ($value, string $pattern = '/\A[^-\x00-\x1f\x7f][^\x00-\x1f\x7f]{0,4095}\z/') use ($bad): string {
+        if (!is_string($value) || preg_match($pattern, $value) !== 1) {
+            throw $bad();
+        }
+        return $value;
+    };
+    $path = function ($value, bool $dir) use ($text, $bad): string {
+        $value = $text($value, '/\A\/[^\x00-\x1f\x7f]{1,4095}\z/');
+        $real = realpath($value);
+        if (in_array('..', explode('/', $value), true) || $real === false || ($dir ? !is_dir($real) : !is_file($real))
+            || preg_match('#\A/(mnt|boot)/#', $real) !== 1) {
+            throw $bad();
+        }
+        return $value;
+    };
+    $list = function ($value) use ($bad): array {
+        if ($value === null) {
+            return [];
+        }
+        if (!is_array($value) || !array_is_list($value)) {
+            throw $bad();
+        }
+        return $value;
+    };
+    if (($data['stackPath'] ?? $folder) !== $folder) {
+        throw $bad();
+    }
     $command = [program('bash'), CM_DIR . '/scripts/compose.sh', '-c', $action, '-p', $project];
     if (($data['useDefaultFileDiscovery'] ?? false) === true && (string) ($data['projectDirectory'] ?? '') !== '') {
-        array_push($command, '-w', (string) $data['projectDirectory']);
+        array_push($command, '-w', $path($data['projectDirectory'], true));
     } else {
-        foreach ((array) ($data['composeFiles'] ?? []) as $file) {
-            array_push($command, '-f', (string) $file);
+        $files = $list($data['composeFiles'] ?? null);
+        if ($files === []) {
+            throw new Fail('Compose Manager names no compose file for this stack', CODE_DEPENDENT);
+        }
+        foreach ($files as $file) {
+            array_push($command, '-f', $path($file, false));
         }
     }
-    if ((string) ($data['envFilePath'] ?? '') !== '') {
-        array_push($command, '-e', (string) $data['envFilePath']);
+    if (($data['envFilePath'] ?? '') !== '' && $data['envFilePath'] !== null
+        && file_exists($text($data['envFilePath'], '/\A\/[^\x00-\x1f\x7f]{1,4095}\z/'))) {
+        array_push($command, '-e', $path($data['envFilePath'], false));
     }
-    if ((string) ($data['credentialId'] ?? '') !== '') {
-        array_push($command, '--credential-id', (string) $data['credentialId']);
+    if (($data['credentialId'] ?? '') !== '' && $data['credentialId'] !== null) {
+        array_push($command, '--credential-id', $text($data['credentialId'], '/\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z/'));
     }
-    foreach ((array) ($data['profiles'] ?? []) as $profile) {
-        array_push($command, '-g', (string) $profile);
+    foreach ($list($data['profiles'] ?? null) as $profile) {
+        array_push($command, '-g', $text($profile, '/\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z/'));
     }
-    array_push($command, '-s', (string) ($data['stackPath'] ?? $folder));
+    array_push($command, '-s', $folder);
     return $command;
 }
 
-/** Start a stack (DOC-3, DOC-10). Returns null, or why it could not be started. */
+/**
+ * Start a stack (DOC-3, DOC-10). Returns null, or why it could not be started.
+ * Gives way at once to a stop of Docker or the array (audit 2026-12-10 S2),
+ * and with a time limit (--within) waits only as long as is left (S4).
+ */
 function stack_start(string $project): ?string
 {
-    $state = stack_state(stack_containers($project));
-    if ($state === 'running') {
-        return null;
+    $containers = stack_containers($project);
+    if ($containers !== null && $containers !== []
+        && count(array_filter($containers, fn($s) => $s !== 'running')) === 0) {
+        return null;   // all running; a paused or restarting one is brought up
     }
+    if (in_array($project, cm_conflicts(), true)) {
+        return 'more than one Compose Manager folder names this stack; rename one';
+    }
+    $left = time_left();
     $folder = cm_stacks()[$project] ?? null;
+    $wait = 0;
     if ($folder !== null) {
         // Compose Manager: up -d, which also brings back removed containers,
         // waiting until healthy if the stack is set to (its own setting).
@@ -1166,23 +1313,41 @@ function stack_start(string $project): ?string
         $timeout = TOOL_TIMEOUT * 5;
         $wait_default = in_array(strtolower((string) ($cm['WAIT_FOR_HEALTHY_DEFAULT'] ?? '')), ['true', '1', 'yes', 'on'], true);
         if (cm_flag("$folder/wait_for_healthy", $wait_default)) {
-            $wait = preg_replace('/[^0-9]/', '', (string) @file_get_contents("$folder/wait_timeout"));
+            $wait = preg_replace('/[^0-9]/', '', (string) small_file("$folder/wait_timeout"));
             $wait = $wait !== '' ? (int) $wait : (int) preg_replace('/[^0-9]/', '', (string) ($cm['WAIT_FOR_HEALTHY_TIMEOUT_DEFAULT'] ?? '300'));
             $wait = max(10, min($wait ?: 300, 3600));
-            array_push($command, '--wait', '--wait-timeout', (string) $wait);
-            $timeout = $wait + TOOL_TIMEOUT * 2;
+            if ($left !== null) {
+                // Leave time for creating the containers and for the rest.
+                $wait = min($wait, (int) floor($left - TOOL_TIMEOUT));
+            }
+            if ($wait >= 10) {
+                array_push($command, '--wait', '--wait-timeout', (string) $wait);
+                $timeout = $wait + TOOL_TIMEOUT * 2;
+            } else {
+                $wait = 0;   // no time to wait: started without waiting
+            }
         }
-        $r = run($command, $timeout);
     } else {
         // Any other tool: only containers that exist can be started; the
         // compose files, .env and profiles are that tool's, never guessed.
-        if ($state === 'missing') {
+        if ($containers === []) {
             return 'the stack has no containers; start it once in your compose tool';
         }
-        $r = run([program('docker'), 'compose', '-p', $project, 'start'], TOOL_TIMEOUT * 2);
+        $command = [program('docker'), 'compose', '-p', $project, 'start'];
+        $timeout = TOOL_TIMEOUT * 2;
     }
+    if ($left !== null) {
+        $timeout = max(5, min($timeout, (int) floor($left - 5)));
+    }
+    $r = run($command, $timeout, group: true, give_way: true);
     if ($r['code'] === 0) {
         return null;
+    }
+    if ($r['gave_way']) {
+        return 'Docker or the array is being stopped';
+    }
+    if ($wait > 0 && stack_state(stack_containers($project)) === 'running') {
+        return "it started, but was not healthy within $wait seconds";
     }
     if ($r['timed_out']) {
         return 'starting it took too long';
@@ -1194,15 +1359,18 @@ function stack_start(string $project): ?string
 /**
  * Stop a stack within $grace seconds in all (DOC-4, DOC-5); the services'
  * own stop_grace_period applies inside that. What still runs then is
- * killed. Returns stopped, killed or failed; null if nothing of it was running.
+ * stopped at once. Returns stopped, killed or failed; null if nothing of it
+ * was running. Every active container of the stack counts, also one started
+ * meanwhile (audit 2026-12-10 B1).
  */
 function stack_stop(string $project, int $grace): ?string
 {
-    $before = stack_containers($project) ?? [];
-    $was_running = array_keys(array_filter($before, fn($s) => $s === 'running'));
+    $was_running = active_containers(stack_containers($project));
     if ($was_running === []) {
         return null;
     }
+    $begin = microtime(true);
+    $generic = fn(int $t) => [program('docker'), 'compose', '-p', $project, 'stop', '-t', (string) $t];
     $folder = cm_stacks()[$project] ?? null;
     $command = null;
     if ($folder !== null) {
@@ -1212,16 +1380,21 @@ function stack_stop(string $project, int $grace): ?string
             $command = null;   // stop it the generic way; stopping matters more
         }
     }
-    $command = $command ?? [program('docker'), 'compose', '-p', $project, 'stop'];
-    $r = run($command, $grace);
-
-    $after = stack_containers($project) ?? [];
-    $left = array_values(array_intersect($was_running, array_keys(array_filter($after, fn($s) => $s === 'running'))));
+    $rest = max(1, $grace - (int) (microtime(true) - $begin));
+    $r = run($command ?? $generic($rest), $rest, group: true);
+    $left = active_containers(stack_containers($project));
+    $rest = $grace - (int) ceil(microtime(true) - $begin);
+    if ($left !== [] && $command !== null && !$r['timed_out'] && $rest >= 1) {
+        // Compose Manager gave up early (its stack lock, say): the generic
+        // way, in the time left, before anything is ended by force.
+        $r = run($generic($rest), $rest + 5, group: true);
+        $left = active_containers(stack_containers($project));
+    }
     $killed = $r['timed_out'] && $left !== [];
     if ($left !== []) {
-        run(array_merge([program('docker'), 'kill'], $left), TOOL_TIMEOUT);
-        $after = stack_containers($project) ?? [];
-        if (array_intersect($was_running, array_keys(array_filter($after, fn($s) => $s === 'running'))) !== []) {
+        // docker stop -t 0 waits until each has really ended, unlike docker kill.
+        run(array_merge([program('docker'), 'stop', '-t', '0'], $left), fitting(TOOL_TIMEOUT, 1));
+        if (active_containers(stack_containers($project)) !== []) {
             return 'failed';
         }
         $killed = true;
@@ -1380,13 +1553,19 @@ function restore_signals(array $previous): void
 /** Take the time limit from --within and catch stop signals from now on. */
 function watch_time(array $options): void
 {
+    set_deadline($options);
+    defer_signals();
+}
+
+/** Take the time limit from --within, if given. */
+function set_deadline(array $options): void
+{
     if ($options['within'] !== null) {
         if (!preg_match('/\A[1-9][0-9]{0,3}\z/', $options['within'])) {
             throw new Fail('--within needs a number of seconds from 1 to 9999.', CODE_USAGE);
         }
         $GLOBALS['vcm_deadline'] = microtime(true) + (int) $options['within'];
     }
-    defer_signals();
 }
 
 /** Seconds left before the deadline, or null without one. */
@@ -1428,8 +1607,11 @@ function stop_dependents(string $volume, array $dependents): array
             log_event("dependent $text of \"$volume\" was left to Unraid: no time was left", true);
             continue;
         }
-        $grace = fitting($dependent['grace']);
         if ($dependent['kind'] === 'stack') {
+            // Room for what follows a stack's grace period: ending what is
+            // left of the stop command and stopping the rest (audit
+            // 2026-12-10 S3).
+            $grace = fitting($dependent['grace'], 3 + KILL_GRACE + 5);
             $result = stack_stop($dependent['stack'], $grace) ?? 'stopped';
             $message = [
                 'stopped' => "Stopped dependent $text.",
@@ -1443,6 +1625,7 @@ function stop_dependents(string $volume, array $dependents): array
             $results[] = $ref + ['result' => $result, 'message' => $message];
             continue;
         }
+        $grace = fitting($dependent['grace']);
         $container = $dependent['container'];
         $begin = microtime(true);
         run([program('docker'), 'stop', '-t', (string) $grace, $container], $grace + 30);
@@ -2301,6 +2484,7 @@ function command_mount(array $args, array $options, bool $json): int
     // (review C5). During cryptsetup, run() replaces these temporarily to stop
     // cryptsetup at once, then restores them on exit.
     $GLOBALS['vcm_stop'] = false;
+    set_deadline($options);   // the page's time limit: waits of stacks fit in it
     $previous_signals = defer_signals();
     try {
         try {
@@ -3116,7 +3300,7 @@ function command_stop_dependents(array $args, array $options, bool $json): int
     $code = $failed ? CODE_BUSY : CODE_OK;
 
     if ($json) {
-        echo json_encode(['ok' => !$failed, 'code' => $code, 'results' => $results], JSON_UNESCAPED_SLASHES), "\n";
+        echo json_encode(['ok' => !$failed, 'code' => $code, 'results' => array_map(fn($r) => array_diff_key($r, ['key' => true]), $results)], JSON_UNESCAPED_SLASHES), "\n";
         return $code;
     }
     if ($results === []) {
@@ -3138,8 +3322,9 @@ function command_stop_dependents(array $args, array $options, bool $json): int
 function command_start_dependents(array $args, array $options, bool $json): int
 {
     if (!$options['all'] || $args !== []) {
-        throw new Fail('Usage: vcmount start-dependents --all', CODE_USAGE);
+        throw new Fail('Usage: vcmount start-dependents --all [--within <seconds>]', CODE_USAGE);
     }
+    watch_time($options);
     $lock = take_lock();
     $config = load_config();
     $live = live_volumes();
@@ -3300,7 +3485,7 @@ function command_options(array $args, bool $json): int
         foreach ($members as $project => $list) {
             $project = (string) $project;
             $stacks[] = ['name' => $project, 'containers' => count($list),
-                         'running' => count(array_filter($list, fn($s) => $s === 'running')),
+                         'running' => count(active_containers($list)),
                          'compose_manager' => isset(cm_stacks()[$project]),
                          'starts_alone' => (object) stack_starts_alone($project, $list, $alone)];
         }
@@ -3910,7 +4095,7 @@ function save_stray_failed(array $state): void
  * key (container name or "stack:<name>") => ['dependent' => the entry,
  * 'uses' => list of ['volume' => name, 'grace' => seconds]].
  */
-function wanted_stray_dependents(array $config, array $live): array
+function wanted_stray_dependents(array $config, array $live, array $projects = []): array
 {
     $allowed = [];
     $wanted = [];
@@ -3927,7 +4112,25 @@ function wanted_stray_dependents(array $config, array $live): array
             }
         }
     }
-    return array_diff_key($wanted, $allowed);
+    $wanted = array_diff_key($wanted, $allowed);
+    // $projects (container => Compose project, from Docker): a container of a
+    // stack that a mounted volume needs, or a stack with a container that a
+    // mounted volume needs, is left alone too: mounted wins (audit 2026-12-10 B5).
+    foreach (array_keys($wanted) as $key) {
+        $key = (string) $key;
+        if (str_starts_with($key, 'stack:')) {
+            $project = substr($key, strlen('stack:'));
+            foreach ($projects as $container => $of) {
+                if ($of === $project && isset($allowed[(string) $container])) {
+                    unset($wanted[$key]);
+                    break;
+                }
+            }
+        } elseif (isset($projects[$key]) && isset($allowed['stack:' . $projects[$key]])) {
+            unset($wanted[$key]);
+        }
+    }
+    return $wanted;
 }
 
 /**
@@ -3958,13 +4161,16 @@ function stray_dependents(): array
         return [];
     }
     $keys = [];
+    $projects = [];
     foreach (preg_split('/\n/', trim($r['out'])) as $line) {
         $parts = explode(' ', trim($line), 2);
         $keys[$parts[0]] = true;
         if (($parts[1] ?? '') !== '') {
             $keys['stack:' . $parts[1]] = true;
+            $projects[$parts[0]] = $parts[1];
         }
     }
+    $wanted = wanted_stray_dependents(load_config(), live_volumes(), $projects);
     $running = array_values(array_intersect(array_keys($wanted), array_keys($keys)));
     $failed = stray_failed_state();
     $now = time();
@@ -3989,7 +4195,7 @@ function stray_dependents(): array
     // or mount is respected (audit S1).
     $config = load_config();
     $live = live_volumes();
-    $wanted = wanted_stray_dependents($config, $live);
+    $wanted = wanted_stray_dependents($config, $live, $projects);
     $failed = stray_failed_state();
     $failed_changed = false;
     $stopped = [];
@@ -4299,10 +4505,11 @@ function volume_log_lines(string $name): array
     // digits, - and _, so this cannot match a longer name by accident.
     $needle = '"' . $name . '"';
     while (($line = fgets($handle)) !== false) {
-        // Not the lines about a container that happens to share the
-        // volume's name (audit 2026-11-27c B7).
-        if (strpos($line, 'veracrypt.mount') !== false && strpos($line, $needle) !== false
-            && (strpos($line, 'dependent ' . $needle) === false || strpos($line, 'of ' . $needle) !== false)) {
+        // Not the lines about a container or stack that happens to share the
+        // volume's name: the dependent's own name is taken out before looking
+        // (audit 2026-11-27c B7, 2026-12-10 B4).
+        $rest = (string) preg_replace('/dependent (?:stack )?"[^"]*"/', 'dependent', $line);
+        if (strpos($line, 'veracrypt.mount') !== false && strpos($rest, $needle) !== false) {
             $lines[] = rtrim($line, "\n");
             if (count($lines) > INFO_LOG_LINES) {
                 array_shift($lines);

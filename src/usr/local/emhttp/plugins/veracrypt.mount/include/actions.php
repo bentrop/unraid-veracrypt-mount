@@ -152,7 +152,7 @@ function vcm_handle(#[\SensitiveParameter] array &$post, bool $https, string $en
                 if ($saved !== null && $password === '' && ($saved['keyfiles'] ?? []) === []) {
                     return vcm_refuse('Enter the password.');
                 }
-                $args = ['mount', $name, $pim !== '' ? '--pim' : '--no-pim'];
+                $args = ['mount', $name, $pim !== '' ? '--pim' : '--no-pim', '--within', (string) (VCM_TIMEOUT - 30)];
                 if ($password === '') {
                     $args[] = '--no-password';
                 }
@@ -162,7 +162,7 @@ function vcm_handle(#[\SensitiveParameter] array &$post, bool $https, string $en
                 if (!is_string($file) || !vcm_plain_mnt_path($file)) {
                     return vcm_refuse('That is not a valid path to a volume file.');
                 }
-                $args = ['mount', '--file', $file, '--name', $name];
+                $args = ['mount', '--file', $file, '--name', $name, '--within', (string) (VCM_TIMEOUT - 30)];
                 if (($post['read_only'] ?? '') === '1') {
                     $args[] = '--read-only';
                 }

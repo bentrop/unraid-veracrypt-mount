@@ -111,6 +111,25 @@ autostart settings are not known to the plugin; the minute check covers them.
   dependents of mounted volumes, stacks included; Compose Manager's autostart may start
   the same stack at the same time, and its lock makes the second one wait and then find
   it running.
+- **Safety rules from audit 2026-12-10.**
+  - `compose.sh` and `docker compose` run as a process group of their own (`setsid`); at
+    the time limit the whole group ends, so no `docker compose` is left holding Compose
+    Manager's stack lock. `compose.sh -c stop` has no time option, so the limit is ours.
+  - A starting stack gives way at once to a stop of Docker or the array (the stop marker
+    or a stop signal). Mounts from the page (`--within 270`) and the Docker-start hook
+    pass a time limit; a stack's wait until healthy is shortened to fit it, and a stack
+    that started but is not healthy in time is reported as such.
+  - Stopping covers every active container of the stack (running, restarting, paused),
+    also one started meanwhile; if Compose Manager gives up early, `docker compose stop
+    -t <rest>` follows; what still runs is stopped with `docker stop -t 0`. During array
+    stop a stack's grace period leaves 13 s for this.
+  - Every value from `compose_args.php` is checked: plain text, no leading `-`, paths
+    absolute and existing under `/mnt` or `/boot` without `..`, `stackPath` equal to the
+    stack folder, profiles and credential IDs by pattern, at least one compose file.
+    Stack folder files are read without following links, plain files only, at most 256
+    bytes. Two folders naming one project: the one named like it wins, else neither.
+  - A stack and a single container of it tied to different volumes: while either volume
+    is mounted, the stray check leaves both alone (mounted wins).
 
 ### 3.4 Conflict check (DOC-7)
 

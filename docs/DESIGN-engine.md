@@ -207,8 +207,8 @@ handled by `stack_start`/`stack_stop` with a generic and a Compose Manager Plus 
 
 **Configuration.** A saved volume has an ordered list `dependents`. Each entry has
 `container` (the name of the Docker container), `grace` (seconds it gets to stop by
-itself, default 10) and `delay` (seconds to wait after starting it, default 0). Compose
-stacks come later.
+itself, default 10) and `delay` (seconds to wait after starting it, default 0). An entry
+with `stack` instead of `container` is a Compose stack (DOC-10, default grace 30).
 
 **On mount (DOC-3).** After the volume is mounted, the dependents are started in list
 order. One that fails does not hold back the others; the volume stays mounted and the

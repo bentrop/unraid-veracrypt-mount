@@ -112,6 +112,20 @@
             });
     }
 
+    /**
+     * In a dialog that cannot be undone, Enter or a stray click on the spot of
+     * the last button must not confirm: Cancel gets the focus. Unraid's dialog
+     * focuses its confirm button on opening and adds "visible" only after
+     * 0.5 s, so look for "showSweetAlert", set at once (owner's test
+     * 2026-12-10: with "visible" Enter forced). Now and once more after it
+     * settles (audit 2026-12-10 B6).
+     */
+    function focusCancel() {
+        var focus = function () { $('.sweet-alert.showSweetAlert button.cancel').trigger('focus'); };
+        focus();
+        setTimeout(focus, 50);
+    }
+
     /** Keep Tab and Shift+Tab cycling inside an open dialog (audit B16.10). */
     function trapTab(e, dialog) {
         if (e.key !== 'Tab' || dialog.prop('hidden')) { return; }
@@ -730,6 +744,7 @@
                         message(f.ok ? 'Started' : 'Could not start', esc(f.ok ? f.message : f.error), f.ok ? 'success' : 'error');
                     });
                 });
+                focusCancel();   // it cannot be undone (audit 2026-12-10 B6)
             });
             $('#vcm-info-title').text(v.display_name);
             $('#vcm-info-body').html(html);
@@ -1311,7 +1326,7 @@
      * confirmation already announced, so it gets no popup; the command line
      * still lists it.
      */
-    var CLEAN_STOP = /^Stopped dependent "/;
+    var CLEAN_STOP = /^Stopped dependent (?:stack )?"/;
     function notesOf(a) {
         return (a.notes || []).filter(function (n) { return !CLEAN_STOP.test(n); }).map(esc).join('<br>');
     }
@@ -1361,12 +1376,7 @@
                     }
                 });
             });
-            // Enter or a stray click on the spot of the last button must not
-            // force: the safe choice has the focus. Unraid's dialog focuses its
-            // confirm button on opening and adds "visible" only after 0.5 s, so
-            // look for "showSweetAlert", set at once (owner's test 2026-12-10:
-            // with "visible" Enter forced).
-            setTimeout(function () { $('.sweet-alert.showSweetAlert button.cancel').trigger('focus'); }, 50);
+            focusCancel();
         });
     }
 
@@ -1563,7 +1573,9 @@
         // stack is almost always the right choice.
         var members = $('#e-dep-members').is(':checked');
         var free = (options.containers || []).filter(function (c) {
-            return used.indexOf('container:' + c) < 0 && (members || !stackOf(c));
+            // Not one whose whole stack is in the list already.
+            return used.indexOf('container:' + c) < 0 && (members || !stackOf(c))
+                && !(stackOf(c) && used.indexOf('stack:' + stackOf(c)) >= 0);
         });
         var html = '';
         if (stacks.length) {
@@ -1797,6 +1809,9 @@
             $('#e-deps').empty();
             (v.dependents || []).forEach(function (d) { $('#e-deps').append(depItem(d)); });
             $('#e-dep-members').prop('checked', false);   // off each time the panel opens
+            // Only where some container belongs to a stack.
+            $('#e-dep-members').closest('dd').prev('dt').addBack()
+                .toggle((options.containers || []).some(function (c) { return !!stackOf(c); }));
             depChoices();
 
             $('#e-remove, #e-apply').toggle(!!editing);
