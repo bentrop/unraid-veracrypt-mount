@@ -72,7 +72,7 @@ $vcm = '/plugins/veracrypt.mount';
 
 <!-- Add / edit a volume (screen s-edit). Only name and file are always
      visible; the boxes below are folded and show their setting on the right.
-     Features that are not built yet (automount, Compose stacks) are left out
+     Features that are not built yet (automount) are left out
      until they exist. -->
 <div id="vcm-edit" hidden>
   <!-- Used only when Unraid shows no title bar above the page (tabs). -->
@@ -143,7 +143,7 @@ $vcm = '/plugins/veracrypt.mount';
 
     <details class="vcm-fold" id="f-deps">
       <summary>Dependents <span class="vcm-sum" id="s-deps"></span></summary>
-      <p class="vcm-note">Containers that run only while this volume is mounted. Started top to bottom,
+      <p class="vcm-note">Containers and Compose stacks that run only while this volume is mounted. Started top to bottom,
          stopped bottom to top. Drag to reorder.</p>
       <ul id="e-deps" class="vcm-deps"></ul>
       <p class="vcm-warning" id="e-deps-time" hidden></p>
@@ -153,6 +153,11 @@ $vcm = '/plugins/veracrypt.mount';
         <dt>Add</dt>
         <dd><div class="vcm-dep-add"><select id="e-dep-choice"></select>
             <input type="button" id="e-dep-add" value="Add"></div></dd>
+        <dt>&nbsp;</dt>
+        <dd class="vcm-optlist"><label class="vcm-check vcm-check-note"><input type="checkbox" id="e-dep-members">
+            <span>Show the containers inside stacks too
+              <span class="vcm-note">Added alone, only that container starts and stops, not the rest of its
+                stack.</span></span></label></dd>
       </dl>
     </details>
 

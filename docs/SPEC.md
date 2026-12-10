@@ -213,11 +213,25 @@ Nothing needs to be installed on the server.
   closed section too. DOC-6 (stopping one started by hand) is built into the minute
   check instead.
 - **DOC-8 (Agreed)** Both Unraid-template containers and Compose stacks are supported.
-  Version 1 starts and stops existing containers; full `up`/`down` integration with
-  Compose Manager can follow.
+  Stacks are built since 2026-12-10, see DOC-10.
 - **DOC-9 (Agreed)** Appdata inside the volume is **optional, default off**. Version 1
   only shows, per dependent, which of its host paths lie inside and outside the volume,
   so the user can move paths deliberately. The plugin does not move data.
+- **DOC-10 (Agreed, built 2026-12-10)** A dependent can be a Compose stack, known by its
+  Compose project name. Any compose tool works through Docker's labels: the stack's
+  existing containers are started and stopped (`docker compose -p <name> start/stop`); a
+  stack without containers is reported ("start it once in your compose tool"), never
+  guessed. A stack in Compose Manager Plus's projects folder gets full support through
+  its own command builder and wrapper: `up -d` (also brings back removed containers),
+  its "wait until healthy" setting, its per-stack lock and state files. On dismount
+  `stop`, never `down`. A stack's grace period (default 30 s) is the limit for all its
+  services together; each service's own `stop_grace_period` applies inside it, and what
+  still runs then is killed (DOC-5). DOC-6 and DOC-7 cover stacks too: the minute check
+  stops a stack started while its volume is locked; the edit panel marks Compose
+  Manager autostart and services with `restart: always`. The Add list offers whole
+  stacks; single containers inside a stack only after ticking "Show the containers
+  inside stacks too", and such a row says which stack it belongs to. Design:
+  `docs/DESIGN-stacks.md`.
 
 ### 5.6 Lifecycle and safe dismount
 
@@ -899,7 +913,6 @@ throwaway containers from `alpine:3.21`, run with `scripts/enginetest.sh`).**
 - Key sources: network-fetched key; TPM-sealed secret.
 - Encrypted partitions and USB drives.
 - NFS export with an explicit host list.
-- Compose `up`/`down` through Compose Manager.
 - Publishing: public repository, Community Apps listing, support thread, translations.
 
 ## 12. Decision log
@@ -940,4 +953,5 @@ throwaway containers from `alpine:3.21`, run with `scripts/enginetest.sh`).**
 | 2026-11-27 | Runtime folder spelled `/run/vcmount` instead of `/var/run/vcmount` (the same folder on Unraid), before going public. Every release needs a changelog entry: `build.py` refuses a version without `###<version>` in the `.plg`. |
 | 2026-11-27 | Array stop with several volumes in use (audit 2026-11-27c S1.4): the forced dismount of all volumes ends what holds them together, in one shared wait, instead of one volume after the other. |
 | 2026-11-27 | TrueCrypt volumes supported without a setting of their own (TC-1): the unlock already tries both formats. No TrueCrypt-only password limit (64 bytes) or PIM check: a TrueCrypt volume cannot have a longer password or a PIM, so a wrong entry is simply a wrong password. Documented as tested with sample volumes only. |
+| 2026-12-10 | Compose stacks as dependents (DOC-10): whole stacks; Compose Manager Plus fully, any other compose tool through Docker's labels (existing containers only); follow each stack's "wait until healthy" setting; `stop`, not `down`; Compose Manager autostart is only warned about, never changed; stack grace period 30 s. Containers inside a stack are offered only behind a checkbox in the Add list. |
 | 2026-11-27 | Default grace period of a new dependent lowered from 60 to 10 seconds, as Docker's own `docker stop`; a dependent that needs longer is killed and reported, so it can be raised. DOC-7 built; DOC-6 later. |

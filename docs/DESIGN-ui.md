@@ -151,6 +151,9 @@ Following the mockups:
   and colour with "12m left". When the time is up but something holds the volume open:
   "idle, held open", on the tile an orange hourglass with "held open". One function
   words all three, so they cannot drift apart.
+- **Compose stacks (DOC-10, 2026-12-10).** The Add list has two groups, Compose stacks
+  and Containers; containers inside a stack only after ticking "Show the containers inside
+  stacks too". Details in `docs/DESIGN-stacks.md`, section 3.5.
 - **Dependents that start by themselves (DOC-7, 2026-11-27).** Marked on their row with
   Unraid's orange warning triangle and the reason ("autostart on", "restart policy");
   one explanation below the list, and the triangle on the closed section's summary.

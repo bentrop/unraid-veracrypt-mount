@@ -27,6 +27,16 @@
                 { "container": "vcm-test-missing", "grace": 5 },
                 { "container": "vcm-test-stubborn", "grace": 5 }
             ]
+        },
+        {
+            "name": "stack-test",
+            "display_name": "Stacks test (same throwaway file, a container and two throwaway Compose stacks)",
+            "file": "/mnt/user/data/veracrypt/throwaway-ntfs",
+            "dependents": [
+                { "container": "vcm-test-good", "grace": 5 },
+                { "stack": "vcm-test", "grace": 8 },
+                { "stack": "vcm-test-plain", "grace": 5 }
+            ]
         }
     ]
 }

@@ -53,7 +53,7 @@ $vcm = '/plugins/veracrypt.mount';
   </dl>
   <blockquote class="inline_help">
     <p>Yes: when volumes are mounted, dismounted or run into problems, Unraid's system log and
-       notifications name the volume and its containers. Useful when tracking down a problem.</p>
+       notifications name the volume and its dependents. Useful when tracking down a problem.</p>
     <p>No (default): the same events are recorded without names, so the system log (which Unraid
        also copies to the flash drive at shutdown and includes in diagnostics) and the
        notifications do not reveal which volumes you have. The Volumes tab still shows everything.

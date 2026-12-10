@@ -6,7 +6,7 @@
 #
 # Usage:  bash /tmp/vcmount-dev/enginetest-on-bob.sh <case>
 # Cases:  wrong-password | busy | undo | unsaved | read-only | windows-names |
-#         dismount-all | dependents | force | share | share-clash |
+#         dismount-all | dependents | force | share | share-clash | stacks | stacks-down |
 #         stop-prepare | stop-check | stop-cleanup
 #
 # It runs ONE case against the throwaway NTFS volume, prints every step with
@@ -109,6 +109,23 @@ finish() {
             echo "removed the throwaway container $c"
         fi
     done
+    # The throwaway stacks: containers and network, then their files. Only
+    # these exact names; never another stack.
+    for p in vcm-test vcm-test-plain; do
+        if [ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$p")" ]; then
+            docker compose -p "$p" down --timeout 1 > /dev/null 2>&1
+            echo "removed the throwaway stack $p (containers and network)"
+        fi
+    done
+    if [ "${CM_STACK##*/}" = vcm-test ] && [ -d "$CM_STACK" ] && [ ! -L "$CM_STACK" ]; then
+        rm -rf -- "$CM_STACK"
+        echo "removed $CM_STACK"
+    fi
+    rm -f /var/run/compose.manager/vcm-test.lock
+    if [ -d "$PLAIN_DIR" ]; then
+        rm -rf -- "$PLAIN_DIR"
+        echo "removed $PLAIN_DIR"
+    fi
     for n in $ALL_NAMES; do
         if ! is_locked "$n"; then
             echo "\"$n\" is not locked; trying one normal dismount"
@@ -137,9 +154,23 @@ verdict() {
 case="${1:-}"
 case "$case" in
     wrong-password|busy|undo|unsaved|read-only|windows-names|dismount-all|dependents|force|share|share-clash) ;;
+    stacks|stacks-down) ;;
     stop-prepare|stop-check|stop-cleanup) ;;
-    *) echo "Unknown case. Cases: wrong-password busy undo unsaved read-only windows-names dismount-all dependents force share share-clash stop-prepare stop-check stop-cleanup"; exit 1 ;;
+    *) echo "Unknown case. Cases: wrong-password busy undo unsaved read-only windows-names dismount-all dependents force share share-clash stacks stacks-down stop-prepare stop-check stop-cleanup"; exit 1 ;;
 esac
+
+# For the stacks cases (DOC-10): a throwaway stack in Compose Manager's projects
+# folder (vcm-test) and one outside it, started by plain docker compose
+# (vcm-test-plain). Both are removed by finish().
+CM_ROOT=""
+if [ -f /boot/config/plugins/compose.manager/compose.manager.cfg ]; then
+    CM_ROOT=$(. /boot/config/plugins/compose.manager/compose.manager.cfg; echo "${PROJECTS_FOLDER:-}")
+fi
+CM_STACK="$CM_ROOT/vcm-test"
+PLAIN_DIR="$DIR/plain"
+STACK_CONTAINERS="vcm-test-calm-1 vcm-test-stubborn-1 vcm-test-plain-a-1 vcm-test-plain-b-1"
+started_at() { docker inspect --type container --format '{{.State.StartedAt}}' "$1" 2> /dev/null; }
+case "$case" in stacks|stacks-down) ALL_NAMES="$ALL_NAMES stack-test" ;; esac
 
 # stop-check and stop-cleanup come after stop-prepare and start from what it
 # left behind, so the "everything must be locked" rule is not for them.
@@ -157,12 +188,22 @@ if [ -e "$BLOCKER" ]; then
     echo "Stopped: $BLOCKER already exists. Nothing was done."
     exit 1
 fi
-for c in $TEST_CONTAINERS vcm-test-missing; do
+for c in $TEST_CONTAINERS vcm-test-missing $STACK_CONTAINERS; do
     if container_exists "$c"; then
         echo "Stopped: a container named $c already exists. Nothing was done."
         exit 1
     fi
 done
+case "$case" in stacks|stacks-down)
+    if [ -z "$CM_ROOT" ] || [ ! -d "$CM_ROOT" ]; then
+        echo "Stopped: Compose Manager's projects folder was not found. Nothing was done."
+        exit 1
+    fi
+    if [ -e "$CM_STACK" ]; then
+        echo "Stopped: $CM_STACK already exists. Nothing was done."
+        exit 1
+    fi
+esac
 good "all test volumes are locked"
 fi
 
@@ -370,6 +411,108 @@ dependents)
         check_not "vcm-test-stubborn is not running" running vcm-test-stubborn
         check "volume is locked" is_locked deps-test
         check "the system log names the kill" grep -q 'dependent "vcm-test-stubborn" of "deps-test" did not stop within 5 seconds and was killed' /var/log/syslog
+    fi
+    ;;
+
+stacks|stacks-down)
+    step "Create the throwaway container and the two throwaway stacks (none started)"
+    check "created vcm-test-good" docker create --name vcm-test-good --init --network none "$IMAGE" sleep 3600
+    mkdir -p "$CM_STACK" "$PLAIN_DIR"
+    # calm stops when asked and has a healthcheck; stubborn ignores the stop
+    # signal and asks for 60 s, more than its stack's grace period of 8 s.
+    cat > "$CM_STACK/compose.yaml" <<EOF
+services:
+  calm:
+    image: $IMAGE
+    init: true
+    command: sleep 3600
+    network_mode: none
+    healthcheck:
+      test: ["CMD", "true"]
+      interval: 2s
+      start_period: 1s
+  stubborn:
+    image: $IMAGE
+    command: sleep 3600
+    network_mode: none
+    stop_grace_period: 60s
+EOF
+    echo vcm-test > "$CM_STACK/name"
+    echo false > "$CM_STACK/autostart"
+    cat > "$PLAIN_DIR/compose.yaml" <<EOF
+services:
+  a:
+    image: $IMAGE
+    init: true
+    command: sleep 3600
+    network_mode: none
+  b:
+    image: $IMAGE
+    init: true
+    command: sleep 3600
+    network_mode: none
+EOF
+    check "created the plain stack's containers" docker compose -p vcm-test-plain -f "$PLAIN_DIR/compose.yaml" create
+
+    if [ "$case" = stacks-down ]; then
+        step "Remove the plain stack's containers again (as after docker compose down)"
+        check "plain stack down" docker compose -p vcm-test-plain down
+        step "Mount stack-test: the plain stack cannot be started without containers"
+        out=$(vc mount stack-test 2>&1)
+        code=$?
+        echo "$out"
+        expect_code 7 $code "mount with a stack that has no containers"
+        has_text 'Dependent stack "vcm-test-plain" could not be started: the stack has no containers; start it once in your compose tool' \
+            "$out" "the message says to start it once in the compose tool"
+        check "vcm-test-good is running" running vcm-test-good
+        check "Compose Manager's stack was created and started" running vcm-test-calm-1
+        if ! is_locked stack-test; then
+            step "Dismount"
+            vc dismount stack-test < /dev/null
+            expect_code 0 $? "dismount"
+            check "volume is locked" is_locked stack-test
+        fi
+        finish
+    fi
+
+    step "Mount stack-test: container, then Compose Manager stack, then plain stack"
+    out=$(vc mount stack-test 2>&1)
+    code=$?
+    echo "$out"
+    expect_code 0 $code "mount"
+    if [ $code -eq 0 ]; then
+        for c in vcm-test-good $STACK_CONTAINERS; do check "$c is running" running "$c"; done
+        a=$(started_at vcm-test-good); b=$(started_at vcm-test-calm-1); c=$(started_at vcm-test-plain-a-1)
+        if [[ "$a" < "$b" && "$b" < "$c" ]]; then good "started in list order"; else bad "order: $a / $b / $c"; fi
+        check "Compose Manager recorded the start" grep -q '"operation":"up"' "$CM_STACK/last_result.json"
+        out=$(vc status stack-test < /dev/null)
+        echo "$out"
+        has_text 'Dependent:   stack "vcm-test" (running)' "$out" "status shows the stack running"
+        out=$(vc options --json < /dev/null)
+        has_text '{"name":"vcm-test","containers":2,"running":2,"compose_manager":true' "$out" "options list the Compose Manager stack"
+        has_text '{"name":"vcm-test-plain","containers":2,"running":2,"compose_manager":false' "$out" "options list the plain stack"
+
+        step "Dismount: plain stack, Compose Manager stack (stubborn is killed after 8 s), container"
+        out=$(vc dismount stack-test < /dev/null 2>&1)
+        code=$?
+        echo "$out"
+        expect_code 0 $code "dismount"
+        has_text 'Stopped dependent stack "vcm-test-plain".' "$out" "plain stack stopped"
+        has_text 'Dependent stack "vcm-test" did not stop within 8 seconds; what still ran was killed.' "$out" "stubborn service killed"
+        for c in vcm-test-good $STACK_CONTAINERS; do check_not "$c is not running" running "$c"; done
+        check "volume is locked" is_locked stack-test
+
+        step "Start the plain stack by hand while the volume is locked; the minute check stops it"
+        check "plain stack started by hand" docker compose -p vcm-test-plain start
+        vc check < /dev/null
+        check_not "vcm-test-plain-a-1 was stopped" running vcm-test-plain-a-1
+        check "the system log names it" grep -q 'dependent stack "vcm-test-plain" was started while "stack-test" is locked, so it was stopped' /var/log/syslog
+
+        step "Recreate the Compose Manager stack while locked (as an update would); the minute check stops it"
+        check "recreated with up -d --force-recreate" docker compose -p vcm-test -f "$CM_STACK/compose.yaml" up -d --force-recreate
+        vc check < /dev/null
+        check_not "vcm-test-calm-1 was stopped" running vcm-test-calm-1
+        check_not "vcm-test-stubborn-1 was stopped" running vcm-test-stubborn-1
     fi
     ;;
 

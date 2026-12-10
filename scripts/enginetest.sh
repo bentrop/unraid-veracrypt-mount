@@ -15,6 +15,10 @@
 #           force            "dismount --force" ends a program and stops a container
 #           share            a hidden read-only SMB share is added on mount, repaired,
 #                            removed on dismount
+#           stacks           a container and two throwaway Compose stacks start on mount,
+#                            stop (or are killed) on dismount; the minute check stops them
+#           stacks-down      a plain stack without containers is reported, Compose
+#                            Manager's stack is created
 #           share-clash      a share name that is already taken is refused, the
 #                            volume is mounted all the same
 #
@@ -46,10 +50,10 @@ case="${1:-}"
 needs_password=yes
 case "$case" in
     wrong-password|stop-check|stop-cleanup) needs_password=no ;;
-    busy|undo|unsaved|read-only|windows-names|dismount-all|dependents|force|share|share-clash|stop-prepare) ;;
+    busy|undo|unsaved|read-only|windows-names|dismount-all|dependents|force|share|share-clash|stacks|stacks-down|stop-prepare) ;;
     *)
         echo "Usage: bash scripts/enginetest.sh <case>"
-        echo "  cases: wrong-password busy undo unsaved read-only windows-names dismount-all dependents force share share-clash"
+        echo "  cases: wrong-password busy undo unsaved read-only windows-names dismount-all dependents force share share-clash stacks stacks-down"
         echo "         stop-prepare stop-check stop-cleanup"
         exit 1
         ;;

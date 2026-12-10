@@ -201,6 +201,10 @@ locked with the same command.
 
 ## 9a. Dependents and the forced dismount (added 2026-11-15)
 
+Compose stacks as dependents (DOC-10, 2026-12-10) are described in
+`docs/DESIGN-stacks.md`: entries `{"stack": <project>}` next to `{"container": <name>}`,
+handled by `stack_start`/`stack_stop` with a generic and a Compose Manager Plus backend.
+
 **Configuration.** A saved volume has an ordered list `dependents`. Each entry has
 `container` (the name of the Docker container), `grace` (seconds it gets to stop by
 itself, default 10) and `delay` (seconds to wait after starting it, default 0). Compose

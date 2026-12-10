@@ -7,9 +7,8 @@
  * logic of their own. The design is in docs/DESIGN-engine.md.
  *
  * Built so far: list, status, mount, dismount (also forced), for volumes that
- * open with a password; dependents that are single containers; SMB shares and
+ * open with a password; dependents (single containers and Compose stacks); SMB shares and
  * the check for network clients (VOL-7); keyfiles, PIM and hidden volumes.
- * Not built yet: Compose stacks.
  *
  * This program never reads a password. cryptsetup reads it directly from
  * standard input.
@@ -130,7 +129,7 @@ Usage:
   vcmount start-dependents --all             start the dependents of every mounted volume
   vcmount cancel-unlock                      stop a mount that is still checking the password
   vcmount repair-shares                      make the SMB shares match the mounted volumes
-  vcmount options                            list the users and containers the forms offer
+  vcmount options                            list the users, containers and stacks the forms offer
   vcmount busy                               say whether another vcmount action is running
   vcmount check                              run every minute by cron: stop dependents of
                                              locked volumes (DOC-6), then lock the volumes
@@ -334,10 +333,14 @@ function check_keyfiles(array $keyfiles, string $volume_file): array
 
 /**
  * Check the "dependents" list of one saved volume. The order of the list is
- * the order in which the containers are started. Each entry:
- *   container: the name of the Docker container
- *   grace:     seconds it gets to stop by itself, default 10
+ * the order in which the dependents are started. Each entry is either
+ *   container: the name of a Docker container, or
+ *   stack:     the project name of a Compose stack (DOC-10),
+ * with
+ *   grace:     seconds it gets to stop by itself, default 10 (a stack 30, for all its services)
  *   delay:     seconds to wait after starting it, default 0
+ * Inside the engine each entry also has "kind" and "key" (the container's name,
+ * or "stack:<name>", which no container name can be).
  */
 function read_dependents(string $volume, $list): array
 {
@@ -346,16 +349,26 @@ function read_dependents(string $volume, $list): array
         throw $fault;
     }
     $dependents = [];
+    $keys = [];
     foreach ($list as $entry) {
-        $container = is_array($entry) ? ($entry['container'] ?? null) : null;
-        $grace = $entry['grace'] ?? DEFAULT_GRACE;
+        if (!is_array($entry) || isset($entry['container']) === isset($entry['stack'])) {
+            throw $fault;   // exactly one of the two
+        }
+        $kind = isset($entry['stack']) ? 'stack' : 'container';
+        $name = $entry[$kind];
+        $grace = $entry['grace'] ?? ($kind === 'stack' ? STACK_GRACE : DEFAULT_GRACE);
         $delay = $entry['delay'] ?? 0;
-        if (!is_string($container) || !preg_match(CONTAINER_PATTERN, $container)
+        if (!is_string($name) || !preg_match($kind === 'stack' ? STACK_PATTERN : CONTAINER_PATTERN, $name)
             || !is_int($grace) || $grace < 1 || $grace > 600
             || !is_int($delay) || $delay < 0 || $delay > 600) {
             throw $fault;
         }
-        $dependents[] = ['container' => $container, 'grace' => $grace, 'delay' => $delay];
+        $key = $kind === 'stack' ? "stack:$name" : $name;
+        if (isset($keys[$key])) {
+            continue;   // listed twice: the first place counts
+        }
+        $keys[$key] = true;
+        $dependents[] = ['kind' => $kind, $kind => $name, 'key' => $key, 'grace' => $grace, 'delay' => $delay];
     }
     return $dependents;
 }
@@ -534,7 +547,9 @@ function describe(string $name, ?array $saved, ?array $live): array
         'pim' => $saved['pim'] ?? false,
         'keyfiles' => $saved['keyfiles'] ?? [],
         'hidden' => $saved['hidden'] ?? false,
-        'dependents' => array_column($saved['dependents'] ?? [], 'container'),
+        // Names for display; a stack is marked as one.
+        'dependents' => array_map(fn($d) => dep_name($d) . ($d['kind'] === 'stack' ? ' (stack)' : ''),
+                                  $saved['dependents'] ?? []),
         'share_active' => share_active($name),
         // LIFE-8: the idle lock time in minutes (null when off) and, for a
         // mounted volume, as the last idle check saw it: the whole minutes
@@ -618,11 +633,13 @@ function mount_problems(string $name, ?array $saved, array $v): array
     if ($saved['dependents'] !== []) {
         $ready = docker_ready();
         foreach ($saved['dependents'] as $dependent) {
-            $running = $ready ? container_running($dependent['container']) : false;
-            if ($running !== true) {
-                $failed[] = ['container' => $dependent['container'],
-                             'reason' => !$ready ? 'the Docker service is not running'
-                                       : ($running === null ? 'there is no such container' : 'it is not running')];
+            $state = $ready ? dep_state($dependent) : null;
+            if ($state !== 'running') {
+                $failed[] = dep_ref($dependent) + [
+                    'reason' => !$ready ? 'the Docker service is not running'
+                        : ($state === 'missing' ? ($dependent['kind'] === 'stack' ? 'the stack has no containers'
+                                                                              : 'there is no such container')
+                        : ($state === 'partly running' ? 'not all of it is running' : 'it is not running'))];
             }
         }
     }
@@ -672,9 +689,8 @@ function command_status(array $args, bool $json): int
             $v['share_active'] ? '' : ' - not active', "\n";
     }
     foreach ($saved['dependents'] ?? [] as $dependent) {
-        $running = docker_ready() ? container_running($dependent['container']) : false;
-        $state = $running === null ? 'does not exist' : ($running ? 'running' : 'stopped');
-        echo 'Dependent:   ', $dependent['container'], " ($state)\n";
+        $state = dep_state($dependent) ?? 'unknown';
+        echo 'Dependent:   ', dep_text($dependent), ' (', $state === 'missing' ? 'does not exist' : $state, ")\n";
     }
     return CODE_OK;
 }
@@ -934,6 +950,312 @@ function starts_alone(array $containers): array
     return $found;
 }
 
+/*
+ * Compose stacks as dependents (DOC-10, docs/DESIGN-stacks.md). A stack is
+ * known by its Compose project name, the label Docker Compose puts on each of
+ * its containers, whatever tool started it. Two backends:
+ *   generic:  any compose tool; starts and stops the stack's existing
+ *             containers by project name (docker compose -p <name> start/stop).
+ *   Compose Manager Plus: for a stack in its projects folder; goes through its
+ *             own command builder and wrapper (up -d, its lock, its state
+ *             files), so its page stays right and removed containers come back.
+ */
+const COMPOSE_LABEL = 'com.docker.compose.project';
+// Compose's own rule for project names.
+const STACK_PATTERN = '/\A[a-z0-9][a-z0-9_-]{0,127}\z/';
+// A stack's grace period by default: the time all its services together get.
+const STACK_GRACE = 30;
+const CM_DIR = '/usr/local/emhttp/plugins/compose.manager';
+const CM_CONFIG = '/boot/config/plugins/compose.manager/compose.manager.cfg';
+
+/** The name of a dependent: its container or its stack. */
+function dep_name(array $dependent): string
+{
+    return $dependent['kind'] === 'stack' ? $dependent['stack'] : $dependent['container'];
+}
+
+/** A dependent for messages: "plex" or stack "immich". */
+function dep_text(array $dependent): string
+{
+    return ($dependent['kind'] === 'stack' ? 'stack ' : '') . '"' . dep_name($dependent) . '"';
+}
+
+/** The dependent as it is saved and handed to the pages. */
+function dep_saved(array $dependent): array
+{
+    return [$dependent['kind'] => dep_name($dependent), 'grace' => $dependent['grace'], 'delay' => $dependent['delay']];
+}
+
+/** The dependent in an answer to the pages: kind and name (and "container", as before). */
+function dep_ref(array $dependent): array
+{
+    $ref = ['kind' => $dependent['kind'], 'name' => dep_name($dependent)];
+    if ($dependent['kind'] === 'container') {
+        $ref['container'] = $dependent['container'];
+    }
+    return $ref;
+}
+
+/**
+ * Compose Manager (Plus) settings, or null if it is not installed or too old
+ * to have its command builder. Its defaults first, then the user's settings.
+ */
+function cm_settings(): ?array
+{
+    static $settings = false;
+    if ($settings === false) {
+        $settings = null;
+        if (is_file(CM_DIR . '/scripts/compose.sh') && is_file(CM_DIR . '/scripts/compose_args.php')) {
+            $defaults = @parse_ini_file(CM_DIR . '/default.cfg', false, INI_SCANNER_RAW);
+            $user = @parse_ini_file(CM_CONFIG, false, INI_SCANNER_RAW);
+            $all = is_array($defaults) ? $defaults : [];
+            foreach (is_array($user) ? $user : [] as $key => $value) {
+                $all[$key] = $value;
+            }
+            $root = (string) ($all['PROJECTS_FOLDER'] ?? '');
+            if ($root !== '' && $root[0] === '/' && is_dir($root)) {
+                $all['PROJECTS_FOLDER'] = rtrim($root, '/');
+                $settings = $all;
+            }
+        }
+    }
+    return $settings;
+}
+
+/**
+ * Compose Manager's stack folders: project name => folder. A folder counts if
+ * it holds a compose file (or Compose Manager's "indirect" pointer); its
+ * project name is in its project_name file, else the folder's name.
+ */
+function cm_stacks(): array
+{
+    static $stacks = null;
+    if ($stacks === null) {
+        $stacks = [];
+        $cm = cm_settings();
+        foreach ($cm === null ? [] : (glob($cm['PROJECTS_FOLDER'] . '/*', GLOB_ONLYDIR) ?: []) as $dir) {
+            if (is_link($dir) || (glob("$dir/*compose*.y*ml") ?: []) === [] && !is_file("$dir/indirect")) {
+                continue;
+            }
+            $project = trim((string) @file_get_contents("$dir/project_name"));
+            $project = $project !== '' ? $project : basename($dir);
+            if (preg_match(STACK_PATTERN, $project) && !isset($stacks[$project])) {
+                $stacks[$project] = $dir;
+            }
+        }
+    }
+    return $stacks;
+}
+
+/** A yes/no file of a Compose Manager stack folder, or $default. */
+function cm_flag(string $file, bool $default): bool
+{
+    $raw = strtolower(trim((string) @file_get_contents($file)));
+    if (in_array($raw, ['true', '1', 'yes', 'on'], true)) {
+        return true;
+    }
+    return in_array($raw, ['false', '0', 'no', 'off'], true) ? false : $default;
+}
+
+/**
+ * The containers of a stack: name => state (running, exited, created ...).
+ * Empty if it has none; null if Docker could not be asked.
+ */
+function stack_containers(string $project): ?array
+{
+    $r = run([program('docker'), 'ps', '-a', '--filter', 'label=' . COMPOSE_LABEL . "=$project",
+              '--format', '{{.Names}} {{.State}}'], TOOL_TIMEOUT);
+    if ($r['code'] !== 0) {
+        return null;
+    }
+    $found = [];
+    foreach (preg_split('/\n/', trim($r['out'])) as $line) {
+        if (preg_match('/\A(\S+) (\S+)\z/', trim($line), $m) && preg_match(CONTAINER_PATTERN, $m[1])) {
+            $found[$m[1]] = $m[2];
+        }
+    }
+    return $found;
+}
+
+/** Of these container states: all running, some, none, or there are none. */
+function stack_state(?array $containers): ?string
+{
+    if ($containers === null) {
+        return null;
+    }
+    if ($containers === []) {
+        return 'missing';
+    }
+    $running = count(array_filter($containers, fn($s) => $s === 'running'));
+    return $running === count($containers) ? 'running' : ($running === 0 ? 'stopped' : 'partly running');
+}
+
+/**
+ * State of a dependent: running, partly running (stacks), stopped, missing,
+ * or null if Docker could not be asked.
+ */
+function dep_state(array $dependent): ?string
+{
+    if (!docker_ready()) {
+        return null;
+    }
+    if ($dependent['kind'] === 'stack') {
+        return stack_state(stack_containers($dependent['stack']));
+    }
+    $running = container_running($dependent['container']);
+    return $running === null ? 'missing' : ($running ? 'running' : 'stopped');
+}
+
+/**
+ * The command Compose Manager runs for this action on this stack, built by its
+ * own command builder, as its autostart does. Throws Fail with a reason.
+ */
+function cm_command(string $project, string $folder, string $action): array
+{
+    $cm = cm_settings();
+    $r = run([program('php'), CM_DIR . '/scripts/compose_args.php', '--compose-root=' . $cm['PROJECTS_FOLDER'],
+              '--project=' . basename($folder), "--action=$action", '--format=json'], TOOL_TIMEOUT);
+    $answer = json_decode(trim($r['out']), true);
+    $data = is_array($answer) && ($answer['result'] ?? '') === 'success' ? ($answer['data'] ?? null) : null;
+    if (!is_array($data)) {
+        $why = is_array($answer) ? (string) ($answer['message'] ?? '') : '';
+        throw new Fail('Compose Manager could not say how to run it' . ($why !== '' ? " ($why)" : ''), CODE_DEPENDENT);
+    }
+    // The project it names must be this one.
+    if (($data['projectName'] ?? null) !== $project) {
+        throw new Fail('Compose Manager names another project for its folder', CODE_DEPENDENT);
+    }
+    $command = [program('bash'), CM_DIR . '/scripts/compose.sh', '-c', $action, '-p', $project];
+    if (($data['useDefaultFileDiscovery'] ?? false) === true && (string) ($data['projectDirectory'] ?? '') !== '') {
+        array_push($command, '-w', (string) $data['projectDirectory']);
+    } else {
+        foreach ((array) ($data['composeFiles'] ?? []) as $file) {
+            array_push($command, '-f', (string) $file);
+        }
+    }
+    if ((string) ($data['envFilePath'] ?? '') !== '') {
+        array_push($command, '-e', (string) $data['envFilePath']);
+    }
+    if ((string) ($data['credentialId'] ?? '') !== '') {
+        array_push($command, '--credential-id', (string) $data['credentialId']);
+    }
+    foreach ((array) ($data['profiles'] ?? []) as $profile) {
+        array_push($command, '-g', (string) $profile);
+    }
+    array_push($command, '-s', (string) ($data['stackPath'] ?? $folder));
+    return $command;
+}
+
+/** Start a stack (DOC-3, DOC-10). Returns null, or why it could not be started. */
+function stack_start(string $project): ?string
+{
+    $state = stack_state(stack_containers($project));
+    if ($state === 'running') {
+        return null;
+    }
+    $folder = cm_stacks()[$project] ?? null;
+    if ($folder !== null) {
+        // Compose Manager: up -d, which also brings back removed containers,
+        // waiting until healthy if the stack is set to (its own setting).
+        try {
+            $command = cm_command($project, $folder, 'up');
+        } catch (Fail $e) {
+            return $e->getMessage();
+        }
+        $cm = cm_settings();
+        $timeout = TOOL_TIMEOUT * 5;
+        $wait_default = in_array(strtolower((string) ($cm['WAIT_FOR_HEALTHY_DEFAULT'] ?? '')), ['true', '1', 'yes', 'on'], true);
+        if (cm_flag("$folder/wait_for_healthy", $wait_default)) {
+            $wait = preg_replace('/[^0-9]/', '', (string) @file_get_contents("$folder/wait_timeout"));
+            $wait = $wait !== '' ? (int) $wait : (int) preg_replace('/[^0-9]/', '', (string) ($cm['WAIT_FOR_HEALTHY_TIMEOUT_DEFAULT'] ?? '300'));
+            $wait = max(10, min($wait ?: 300, 3600));
+            array_push($command, '--wait', '--wait-timeout', (string) $wait);
+            $timeout = $wait + TOOL_TIMEOUT * 2;
+        }
+        $r = run($command, $timeout);
+    } else {
+        // Any other tool: only containers that exist can be started; the
+        // compose files, .env and profiles are that tool's, never guessed.
+        if ($state === 'missing') {
+            return 'the stack has no containers; start it once in your compose tool';
+        }
+        $r = run([program('docker'), 'compose', '-p', $project, 'start'], TOOL_TIMEOUT * 2);
+    }
+    if ($r['code'] === 0) {
+        return null;
+    }
+    if ($r['timed_out']) {
+        return 'starting it took too long';
+    }
+    $lines = array_values(array_filter(array_map('trim', preg_split('/\n/', $r['err'] . "\n" . $r['out']))));
+    return $lines === [] ? 'it could not be started' : implode(' ', array_slice($lines, -2));
+}
+
+/**
+ * Stop a stack within $grace seconds in all (DOC-4, DOC-5); the services'
+ * own stop_grace_period applies inside that. What still runs then is
+ * killed. Returns stopped, killed or failed; null if nothing of it was running.
+ */
+function stack_stop(string $project, int $grace): ?string
+{
+    $before = stack_containers($project) ?? [];
+    $was_running = array_keys(array_filter($before, fn($s) => $s === 'running'));
+    if ($was_running === []) {
+        return null;
+    }
+    $folder = cm_stacks()[$project] ?? null;
+    $command = null;
+    if ($folder !== null) {
+        try {
+            $command = cm_command($project, $folder, 'stop');
+        } catch (Fail $e) {
+            $command = null;   // stop it the generic way; stopping matters more
+        }
+    }
+    $command = $command ?? [program('docker'), 'compose', '-p', $project, 'stop'];
+    $r = run($command, $grace);
+
+    $after = stack_containers($project) ?? [];
+    $left = array_values(array_intersect($was_running, array_keys(array_filter($after, fn($s) => $s === 'running'))));
+    $killed = $r['timed_out'] && $left !== [];
+    if ($left !== []) {
+        run(array_merge([program('docker'), 'kill'], $left), TOOL_TIMEOUT);
+        $after = stack_containers($project) ?? [];
+        if (array_intersect($was_running, array_keys(array_filter($after, fn($s) => $s === 'running'))) !== []) {
+            return 'failed';
+        }
+        $killed = true;
+    }
+    // Compose ends a service that outlasts its own stop_grace_period with SIGKILL (137).
+    foreach ($was_running as $container) {
+        if (!$killed && container_exit_code($container) === 137) {
+            $killed = true;
+        }
+    }
+    return $killed ? 'killed' : 'stopped';
+}
+
+/**
+ * DOC-7 for stacks: Compose Manager autostart on, and services with restart
+ * policy "always" (back on every Docker start). unless-stopped is Compose's
+ * usual policy and stays stopped once stopped, so it is not marked.
+ */
+function stack_starts_alone(string $project, array $containers, array $alone): array
+{
+    // $alone: starts_alone() of all containers, already asked by the caller.
+    $found = [];
+    $folder = cm_stacks()[$project] ?? null;
+    if ($folder !== null && cm_flag("$folder/autostart", false)) {
+        $found['autostart'] = true;
+    }
+    foreach (array_keys($containers) as $container) {
+        if (($alone[$container]['restart'] ?? '') === 'always') {
+            $found['restart'] = 'always';
+        }
+    }
+    return $found;
+}
+
 /**
  * Start the dependents of a volume in list order (DOC-3). One that fails does
  * not hold back the others. Returns the failures, each with its reason.
@@ -948,11 +1270,13 @@ function start_dependents(string $volume, array $dependents): array
         if (stop_requested()) {
             break;
         }
-        $container = $dependent['container'];
         $reason = null;
         if (!docker_ready()) {
             $reason = 'the Docker service is not running';
+        } elseif ($dependent['kind'] === 'stack') {
+            $reason = stack_start($dependent['stack']);
         } else {
+            $container = $dependent['container'];
             $running = container_running($container);
             if ($running === null) {
                 $reason = 'there is no container with this name';
@@ -964,8 +1288,8 @@ function start_dependents(string $volume, array $dependents): array
             }
         }
         if ($reason !== null) {
-            $failed[] = ['container' => $container, 'reason' => $reason];
-            log_event("dependent \"$container\" of \"$volume\" could not be started", true);
+            $failed[] = dep_ref($dependent) + ['reason' => $reason];
+            log_event('dependent ' . dep_text($dependent) . " of \"$volume\" could not be started", true);
         } elseif ($dependent['delay'] > 0 && $i < $last && !pause($dependent['delay'])) {
             break;
         }
@@ -1092,17 +1416,34 @@ function stop_dependents(string $volume, array $dependents): array
         return $results;   // without the Docker service no container is running
     }
     foreach (array_reverse($dependents) as $dependent) {
-        $container = $dependent['container'];
-        if (!container_running($container)) {
+        $text = dep_text($dependent);
+        $ref = dep_ref($dependent) + ['key' => $dependent['key']];
+        $state = dep_state($dependent);
+        if ($state !== 'running' && $state !== 'partly running') {
             continue;
         }
         if (out_of_time()) {
-            $results[] = ['container' => $container, 'result' => 'failed',
-                          'message' => "Dependent \"$container\" was left running: no time was left."];
-            log_event("dependent \"$container\" of \"$volume\" was left to Unraid: no time was left", true);
+            $results[] = $ref + ['result' => 'failed',
+                                 'message' => "Dependent $text was left running: no time was left."];
+            log_event("dependent $text of \"$volume\" was left to Unraid: no time was left", true);
             continue;
         }
         $grace = fitting($dependent['grace']);
+        if ($dependent['kind'] === 'stack') {
+            $result = stack_stop($dependent['stack'], $grace) ?? 'stopped';
+            $message = [
+                'stopped' => "Stopped dependent $text.",
+                'killed' => "Dependent $text did not stop within $grace seconds; what still ran was killed.",
+                'failed' => "Dependent $text could not be stopped.",
+            ][$result];
+            if ($result !== 'stopped') {
+                log_event("dependent $text of \"$volume\" " . ($result === 'killed'
+                    ? "did not stop within $grace seconds and was killed" : 'could not be stopped'), true);
+            }
+            $results[] = $ref + ['result' => $result, 'message' => $message];
+            continue;
+        }
+        $container = $dependent['container'];
         $begin = microtime(true);
         run([program('docker'), 'stop', '-t', (string) $grace, $container], $grace + 30);
         $took = microtime(true) - $begin;
@@ -1124,7 +1465,7 @@ function stop_dependents(string $volume, array $dependents): array
             $result = 'stopped';
             $message = "Stopped dependent \"$container\".";
         }
-        $results[] = ['container' => $container, 'result' => $result, 'message' => $message];
+        $results[] = $ref + ['result' => $result, 'message' => $message];
     }
     return $results;
 }
@@ -2019,7 +2360,7 @@ function command_mount(array $args, array $options, bool $json): int
             echo 'Shared as \\\\', php_uname('n'), '\\', $name, ".\n";
         }
         foreach ($failed as $f) {
-            fwrite(STDERR, "Dependent \"{$f['container']}\" could not be started: {$f['reason']}\n");
+            fwrite(STDERR, "Dependent " . ($f['kind'] === 'stack' ? 'stack ' : '') . "\"{$f['name']}\" could not be started: {$f['reason']}\n");
         }
         if ($share_error === null && top_folder_blocked($name, $saved ? $volume : null)) {
             echo "Note: the share cannot write yet, because the volume's top folder belongs to another user.\n",
@@ -2414,7 +2755,7 @@ function do_dismount(string $name, ?array $volume, ?array $live, bool $force, bo
             $back = '';
             if (!$force && !$first_pass && $saved && !stop_requested() && array_started()) {
                 $back = restore_after_busy($name, $volume, $point, !empty($live['read_only']),
-                                           array_column($stopped_deps, 'container'));
+                                           array_column($stopped_deps, 'key'));
             }
             $fail = new Fail(
                 "Dismount aborted: \"$name\" is still in use. It stays mounted"
@@ -2593,7 +2934,7 @@ function restore_after_busy(string $name, array $volume, string $point, bool $re
     // Only the dependents this dismount stopped; one stopped before stays
     // stopped (audit 2026-11-27d F2).
     $volume['dependents'] = array_values(array_filter(
-        $volume['dependents'], fn($d) => in_array($d['container'], $were_running, true)
+        $volume['dependents'], fn($d) => in_array($d['key'], $were_running, true)
     ));
     $done = [];
     if ($volume['share'] !== null) {
@@ -2820,7 +3161,7 @@ function command_start_dependents(array $args, array $options, bool $json): int
     }
     echo $started === 0 ? "No mounted volume has dependents.\n" : "Dependents of the mounted volumes are running.\n";
     foreach ($failed as $f) {
-        fwrite(STDERR, "Dependent \"{$f['container']}\" could not be started: {$f['reason']}\n");
+        fwrite(STDERR, "Dependent " . ($f['kind'] === 'stack' ? 'stack ' : '') . "\"{$f['name']}\" could not be started: {$f['reason']}\n");
     }
     return $code;
 }
@@ -2929,22 +3270,50 @@ function command_options(array $args, bool $json): int
     $containers = [];
     $alone = [];
     $notes = [];
+    // Stacks (DOC-10): every Compose project Docker knows, plus Compose
+    // Manager's stacks that have no containers yet. Per stack: its containers,
+    // how many run, whether Compose Manager runs it (full support) and what
+    // starts it by itself (DOC-7).
+    $stacks = [];
+    $in_stack = [];
     if (docker_ready()) {
-        $r = run([program('docker'), 'ps', '-a', '--format', '{{.Names}}'], TOOL_TIMEOUT);
+        $r = run([program('docker'), 'ps', '-a', '--format',
+                  '{{.Names}} {{.State}} {{.Label "' . COMPOSE_LABEL . '"}}'], TOOL_TIMEOUT);
+        $members = [];
         foreach (preg_split('/\n/', trim($r['out'])) as $line) {
-            if (preg_match(CONTAINER_PATTERN, $line)) {
-                $containers[] = $line;
+            $parts = explode(' ', trim($line), 3);
+            if (!preg_match(CONTAINER_PATTERN, $parts[0])) {
+                continue;
+            }
+            $containers[] = $parts[0];
+            if (preg_match(STACK_PATTERN, $parts[2] ?? '')) {
+                $members[$parts[2]][$parts[0]] = $parts[1] ?? '';
+                $in_stack[$parts[0]] = $parts[2];
             }
         }
         sort($containers);
         $alone = starts_alone($containers);
+        foreach (array_keys(cm_stacks()) as $project) {
+            $members[$project] = $members[$project] ?? [];
+        }
+        ksort($members);
+        foreach ($members as $project => $list) {
+            $project = (string) $project;
+            $stacks[] = ['name' => $project, 'containers' => count($list),
+                         'running' => count(array_filter($list, fn($s) => $s === 'running')),
+                         'compose_manager' => isset(cm_stacks()[$project]),
+                         'starts_alone' => (object) stack_starts_alone($project, $list, $alone)];
+        }
     } else {
         $notes[] = 'The Docker service is not running, so no containers can be listed.';
     }
 
     if ($json) {
         echo json_encode(['ok' => true, 'users' => $users, 'containers' => $containers,
-                          'starts_alone' => (object) $alone, 'notes' => $notes,
+                          'starts_alone' => (object) $alone, 'stacks' => $stacks,
+                          // container => its stack, for containers that belong to one
+                          'in_stack' => (object) $in_stack,
+                          'compose_manager' => cm_settings() !== null, 'notes' => $notes,
                           'shutdown_timeout' => shutdown_timeout()],
             JSON_UNESCAPED_SLASHES), "\n";
         return CODE_OK;
@@ -2953,6 +3322,9 @@ function command_options(array $args, bool $json): int
     echo 'Containers: ', $containers === [] ? '-' : implode(', ', $containers), "\n";
     // Usually many: names only here, the reasons are in --json and on the page.
     echo 'Start alone: ', $alone === [] ? '-' : implode(', ', array_keys($alone)), "\n";
+    echo 'Stacks:     ', $stacks === [] ? '-' : implode(', ', array_map(
+        fn($s) => $s['name'] . ' (' . $s['running'] . '/' . $s['containers'] . ($s['compose_manager'] ? ', Compose Manager' : '')
+            . (((array) $s['starts_alone']) !== [] ? ', starts alone' : '') . ')', $stacks)), "\n";
     foreach ($notes as $note) {
         echo $note, "\n";
     }
@@ -3297,15 +3669,36 @@ function idle_blockers(array $volume, string $point, string $dm): array
         $blockers[] = $holder['label'];
     }
     $device_number = trim((string) @file_get_contents("/sys/block/$dm/dev"));
-    if ($device_number !== '') {
-        $dependents = array_column($volume['dependents'], 'container');
-        foreach (mount_users($device_number)['containers'] as $label) {
-            if (!in_array(substr($label, strlen('container ')), $dependents, true)) {
+    $users = $device_number === '' ? [] : mount_users($device_number)['containers'];
+    if ($users !== []) {
+        // Docker is asked only when a container uses the volume, and then
+        // once for every stack's containers together.
+        $stacks = array_column(array_filter($volume['dependents'], fn($d) => $d['kind'] === 'stack'), 'stack');
+        $projects = $stacks === [] ? [] : container_projects();
+        foreach ($users as $label) {
+            $container = substr($label, strlen('container '));
+            $own = in_array($container, array_column($volume['dependents'], 'container'), true)
+                || in_array($projects[$container] ?? null, $stacks, true);
+            if (!$own) {
                 $blockers[] = $label;
             }
         }
     }
     return $blockers;
+}
+
+/** Every container that belongs to a Compose stack: name => project. One question to Docker. */
+function container_projects(): array
+{
+    $r = run([program('docker'), 'ps', '-a', '--format', '{{.Names}} {{.Label "' . COMPOSE_LABEL . '"}}'], TOOL_TIMEOUT);
+    $found = [];
+    foreach ($r['code'] === 0 ? preg_split('/\n/', trim($r['out'])) : [] as $line) {
+        $parts = explode(' ', trim($line), 2);
+        if (($parts[1] ?? '') !== '') {
+            $found[$parts[0]] = $parts[1];
+        }
+    }
+    return $found;
 }
 
 /** Is Unraid's array started? Volumes are only locked when idle while it is. */
@@ -3494,7 +3887,9 @@ function stray_failed_state(): array
     $state = [];
     foreach (is_array($data) ? $data : [] as $container => $since) {
         $container = (string) $container;
-        if (preg_match(CONTAINER_PATTERN, $container) && is_int($since)) {
+        $stack = strncmp($container, 'stack:', 6) === 0;
+        if (preg_match($stack ? STACK_PATTERN : CONTAINER_PATTERN, $stack ? substr($container, 6) : $container)
+            && is_int($since)) {
             $state[$container] = $since;
         }
     }
@@ -3511,8 +3906,9 @@ function save_stray_failed(array $state): void
 }
 
 /**
- * Containers that are dependents of locked (or unmounted) volumes and of no
- * mounted volume: container => list of ['volume' => name, 'grace' => seconds].
+ * Dependents of locked (or unmounted) volumes and of no mounted volume:
+ * key (container name or "stack:<name>") => ['dependent' => the entry,
+ * 'uses' => list of ['volume' => name, 'grace' => seconds]].
  */
 function wanted_stray_dependents(array $config, array $live): array
 {
@@ -3524,9 +3920,10 @@ function wanted_stray_dependents(array $config, array $live): array
         $mounted = ($live[$name]['mounted_at'] ?? null) !== null;
         foreach ($volume['dependents'] as $dependent) {
             if ($mounted) {
-                $allowed[$dependent['container']] = true;
+                $allowed[$dependent['key']] = true;
             } else {
-                $wanted[$dependent['container']][] = ['volume' => $name, 'grace' => $dependent['grace']];
+                $wanted[$dependent['key']]['dependent'] = $dependent;
+                $wanted[$dependent['key']]['uses'][] = ['volume' => $name, 'grace' => $dependent['grace']];
             }
         }
     }
@@ -3553,13 +3950,22 @@ function stray_dependents(): array
         }
         return [];
     }
-    // Only names, so Docker answers from memory and no disk is read. If Docker
-    // is not running (or not answering), there is nothing to stop.
-    $r = run([program('docker'), 'ps', '--format', '{{.Names}}'], 10);
+    // Only names and the stack label, so Docker answers from memory and no
+    // disk is read. If Docker is not running (or not answering), there is
+    // nothing to stop.
+    $r = run([program('docker'), 'ps', '--format', '{{.Names}} {{.Label "' . COMPOSE_LABEL . '"}}'], 10);
     if ($r['code'] !== 0) {
         return [];
     }
-    $running = array_values(array_intersect(array_keys($wanted), preg_split('/\n/', trim($r['out']))));
+    $keys = [];
+    foreach (preg_split('/\n/', trim($r['out'])) as $line) {
+        $parts = explode(' ', trim($line), 2);
+        $keys[$parts[0]] = true;
+        if (($parts[1] ?? '') !== '') {
+            $keys['stack:' . $parts[1]] = true;
+        }
+    }
+    $running = array_values(array_intersect(array_keys($wanted), array_keys($keys)));
     $failed = stray_failed_state();
     $now = time();
     // Skip containers that failed to stop recently so cron does not hold the
@@ -3588,25 +3994,32 @@ function stray_dependents(): array
     $failed_changed = false;
     $stopped = [];
     foreach ($to_stop as $container) {
+        // $container is the key: a container's name, or "stack:<name>".
         $container = (string) $container;
         if (!array_started() || stop_requested()) {
             break;
         }
-        if (!isset($wanted[$container]) || container_running($container) !== true) {
+        $dependent = $wanted[$container]['dependent'] ?? null;
+        $state = $dependent === null ? null : dep_state($dependent);
+        if ($state !== 'running' && $state !== 'partly running') {
             if (isset($failed[$container])) {
                 unset($failed[$container]);
                 $failed_changed = true;
             }
             continue;   // mounted, detached or stopped meanwhile
         }
-        $volumes = array_column($wanted[$container], 'volume');
-        $grace = max(array_column($wanted[$container], 'grace'));
-        run([program('docker'), 'stop', '-t', (string) $grace, $container], $grace + 30);
-        $done = container_running($container) === false;
+        $volumes = array_column($wanted[$container]['uses'], 'volume');
+        $grace = max(array_column($wanted[$container]['uses'], 'grace'));
+        if ($dependent['kind'] === 'stack') {
+            $done = in_array(stack_stop($dependent['stack'], $grace), [null, 'stopped', 'killed'], true);
+        } else {
+            run([program('docker'), 'stop', '-t', (string) $grace, $container], $grace + 30);
+            $done = container_running($container) === false;
+        }
         $vol_text = count($volumes) === 1
             ? "\"{$volumes[0]}\" is locked"
             : quoted_list($volumes) . ' are locked';
-        $message = "dependent \"$container\" was started while $vol_text"
+        $message = 'dependent ' . dep_text($dependent) . " was started while $vol_text"
             . ($done ? ', so it was stopped' : ', and it could not be stopped');
         // Check every locked volume's mount folder (audit B3). Only remove our
         // own default /mnt/addons/<volume> folder, never custom paths or through
@@ -3974,10 +4387,9 @@ function command_info(array $args, bool $json): int
     if ($saved !== null) {
         $ready = docker_ready();
         foreach ($saved['dependents'] as $dependent) {
-            $running = $ready ? container_running($dependent['container']) : null;
-            $info['dependents'][] = [
-                'container' => $dependent['container'],
-                'state' => !$ready ? 'unknown' : ($running === null ? 'not found' : ($running ? 'running' : 'stopped')),
+            $state = $ready ? dep_state($dependent) : null;
+            $info['dependents'][] = dep_ref($dependent) + [
+                'state' => $state === null ? 'unknown' : ($state === 'missing' ? 'not found' : $state),
                 'grace' => $dependent['grace'],
                 'delay' => $dependent['delay'],
             ];
@@ -4004,7 +4416,7 @@ function command_info(array $args, bool $json): int
         printf("%-13s%s\n", ucfirst($key) . ':', $value);
     }
     foreach ($info['dependents'] as $d) {
-        echo 'Dependent:   ', $d['container'], ' (', $d['state'], ")\n";
+        echo 'Dependent:   ', $d['kind'] === 'stack' ? 'stack ' : '', $d['name'], ' (', $d['state'], ")\n";
     }
     foreach ($info['log'] as $line) {
         echo 'Log:         ', $line, "\n";
@@ -4088,7 +4500,7 @@ function volume_for_file(array $v): array
         $out['share'] = $v['share'];
     }
     if ($v['dependents'] !== []) {
-        $out['dependents'] = $v['dependents'];
+        $out['dependents'] = array_map('dep_saved', $v['dependents']);
     }
     if ($v['idle_lock'] !== null) {
         $out['idle_lock'] = $v['idle_lock'];

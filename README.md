@@ -40,11 +40,13 @@ Mounting a volume that needs a PIM and a keyfile.
   trace in the plugin's settings or log.
 - **Per-user SMB shares** in the manner of Unraid's "Private" shares: each user gets
   no access, read-only or read/write; the share can be hidden from network browsing.
-- **Dependents:** containers that run only while their volume is mounted. They start
-  in the order you set and stop in reverse, each with its own grace period before it
-  is stopped by force. A dependent started while its volume is locked (by hand or by
-  Docker) is stopped again within a minute, so it cannot write into the empty mount
-  folder.
+- **Dependents:** containers and Docker Compose stacks that run only while their
+  volume is mounted. They start in the order you set and stop in reverse, each with its
+  own grace period before it is stopped by force. A dependent started while its volume
+  is locked (by hand or by Docker) is stopped again within a minute, so it cannot write
+  into the empty mount folder. Stacks work with any compose tool through Docker; with
+  Compose Manager Plus they get full support (stacks recreated if needed, its "wait until
+  healthy" setting, its page kept up to date).
 - **Safe dismount:** before the array stops or the server shuts down, the dependents
   are stopped and every volume is dismounted. A normal dismount never takes a volume
   away from a program or a computer that still uses it: with a file open over the
@@ -87,8 +89,10 @@ Mounting a volume that needs a PIM and a keyfile.
   than VeraCrypt: better copy its files into a new VeraCrypt volume. (VeraCrypt up to
   version 1.25.9 can also convert one in place: Volumes > Change Volume Password, with
   "TrueCrypt mode" ticked; later versions dropped TrueCrypt mode.)
-- Not built yet: mounting automatically at array start, and Docker Compose stacks as
-  dependents.
+- Not built yet: mounting automatically at array start.
+- A Compose stack started by another tool than Compose Manager Plus is started and
+  stopped through its existing containers only: after `docker compose down`, start it
+  once in that tool before mounting.
 - A hidden volume has no write protection on Linux: mounting its outer volume
   read-write can overwrite it. Mount the outer volume read-only.
 - FAT32, exFAT and NTFS have no Unix file permissions, so some containers (databases

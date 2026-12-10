@@ -24,7 +24,7 @@ DEV_CONFIG="$(dirname "$0")/../scripts/volumes.dev.json"
 [ -f "$DEV_CONFIG" ] && export VCMOUNT_CONFIG="$DEV_CONFIG"
 # dev-only-end
 WAIT=5       # seconds between tries while another vcmount action is running
-BUDGET=300   # seconds in all; dependents with long delays fit easily
+BUDGET=900   # seconds in all; also stacks that wait until healthy (DOC-10)
 
 say() { logger -t veracrypt.mount "Docker start: $*"; }
 

@@ -115,7 +115,7 @@
     /** Keep Tab and Shift+Tab cycling inside an open dialog (audit B16.10). */
     function trapTab(e, dialog) {
         if (e.key !== 'Tab' || dialog.prop('hidden')) { return; }
-        if ($('.sweet-alert.visible').length) { return; }
+        if ($('.sweet-alert.showSweetAlert').length) { return; }
         var list = focusables(dialog);
         if (!list.length) { e.preventDefault(); return; }
         var first = list[0], last = list[list.length - 1];
@@ -568,7 +568,7 @@
                 '<div class="vcm-vol-text">' + twoLines(label, where, title) + '</div></div></td>' +
             '<td>' + shareCell(v) + '</td>' +
             '<td>' + (deps.length
-                ? twoLines(deps.length + (deps.length === 1 ? ' container' : ' containers'), esc(deps.join(', ')),
+                ? twoLines(deps.length + (deps.length === 1 ? ' dependent' : ' dependents'), esc(deps.join(', ')),
                            'Started in this order, stopped in reverse: ' + deps.join(', '))
                 : twoLines('<span class="vcm-dim">-</span>', '')) + '</td>' +
             '<td>' + usageCell(v) + '</td>' +
@@ -685,7 +685,7 @@
             }
             html += infoRow('Share', v.share ? $('<div>').html(shareCell(v)).text().replace(/\s+/g, ' ') : 'not shared');
             html += infoRow('Dependents', (a.dependents || []).length ? a.dependents.map(function (d) {
-                return esc(d.container) + ' <span class="vcm-dim">(' + esc(d.state) + ', stop within ' + esc(d.grace) + ' s)</span>';
+                return depLabel(d) + ' <span class="vcm-dim">(' + esc(d.state) + ', stop within ' + esc(d.grace) + ' s)</span>';
             }).join('<br>') : 'none') + '</dl>';
             if (v.saved && !a.log_names) {
                 html += '<h4>Recent log</h4><p class="vcm-note">Names are not shown in the logs (Settings tab, ' +
@@ -1061,7 +1061,7 @@
         }
         if (a.share_error) { notes.push(esc(a.share_error)); }
         (a.failed_dependents || []).forEach(function (f) {
-            notes.push('Dependent ' + esc(f.container) + ' could not be started: ' + esc(f.reason));
+            notes.push('Dependent ' + depLabel(f) + ' could not be started: ' + esc(f.reason));
         });
         if (notes.length) {
             var problems = notes.length > (late ? 1 : 0);
@@ -1362,8 +1362,11 @@
                 });
             });
             // Enter or a stray click on the spot of the last button must not
-            // force: the safe choice has the focus.
-            setTimeout(function () { $('.sweet-alert.visible button.cancel').trigger('focus'); }, 50);
+            // force: the safe choice has the focus. Unraid's dialog focuses its
+            // confirm button on opening and adds "visible" only after 0.5 s, so
+            // look for "showSweetAlert", set at once (owner's test 2026-12-10:
+            // with "visible" Enter forced).
+            setTimeout(function () { $('.sweet-alert.showSweetAlert button.cancel').trigger('focus'); }, 50);
         });
     }
 
@@ -1420,24 +1423,83 @@
             '</select> <span class="vcm-note vcm-ro-hint" hidden>read-only while the volume is mounted read-only</span></td></tr>';
     }
 
+    /**
+     * A dependent from the engine (kind and name; older answers only have
+     * "container") as HTML: a stack gets Unraid's stack icon and the word.
+     */
+    function depLabel(d) {
+        var stack = d.kind === 'stack';
+        return (stack ? '<i class="fa fa-cubes vcm-dim" title="Compose stack"></i> stack ' : '')
+            + esc(d.name || d.container);
+    }
+
+    /** The stack a container belongs to, or ''. */
+    function stackOf(container) {
+        var map = options.in_stack || {};
+        return Object.prototype.hasOwnProperty.call(map, container) ? map[container] : '';
+    }
+
+    /** The options' entry for a stack, or null. */
+    function stackInfo(name) {
+        var found = null;
+        (options.stacks || []).forEach(function (s) { if (s.name === name) { found = s; } });
+        return found;
+    }
+
     function depItem(dep) {
-        var known = (options.containers || []).indexOf(dep.container) >= 0;
+        // A saved entry has either "container" or "stack" (DOC-10).
+        var kind = dep.stack ? 'stack' : 'container';
+        var name = dep.stack || dep.container;
+        var stack = kind === 'stack' ? stackInfo(name) : null;
+        var known = kind === 'stack' ? stack !== null : (options.containers || []).indexOf(name) >= 0;
         // DOC-7: marked on its row with the reason; #e-deps-alone explains.
-        var alone = options.starts_alone && Object.prototype.hasOwnProperty.call(options.starts_alone, dep.container)
-            ? options.starts_alone[dep.container] : null;
-        var why = alone ? [alone.autostart ? 'autostart on' : '', alone.restart ? 'restart policy' : ''].filter(Boolean) : [];
-        var whyLong = alone ? [alone.autostart ? 'Unraid autostart is on.' : '',
-                               alone.restart ? 'Docker restart policy: ' + alone.restart + '.' : ''].filter(Boolean) : [];
+        var alone = null;
+        if (kind === 'stack') {
+            alone = stack && stack.starts_alone && Object.keys(stack.starts_alone).length ? stack.starts_alone : null;
+        } else if (options.starts_alone && Object.prototype.hasOwnProperty.call(options.starts_alone, name)) {
+            alone = options.starts_alone[name];
+        }
+        var why = alone ? [alone.autostart ? (kind === 'stack' ? 'Compose autostart on' : 'autostart on') : '',
+                           alone.restart ? (kind === 'stack' ? 'restart: always' : 'restart policy') : ''].filter(Boolean) : [];
+        var whyLong = alone ? [alone.autostart ? (kind === 'stack' ? 'Compose Manager starts this stack with the array.'
+                                                                  : 'Unraid autostart is on.') : '',
+                               alone.restart ? (kind === 'stack' ? 'A service has the restart policy "always".'
+                                                                : 'Docker restart policy: ' + alone.restart + '.') : ''].filter(Boolean) : [];
+        var detail = stack ? ' <span class="vcm-dim">(' + (stack.containers === 1 ? '1 container' : stack.containers + ' containers')
+            + (stack.compose_manager ? '' : ', other compose tool') + ')</span>' : '';
+        // A single container of a stack: allowed, with a quiet reminder.
+        var member = kind === 'container' ? stackOf(name) : '';
+        if (member) {
+            detail = ' <span class="vcm-dim" title="Only this container is started and stopped, not the rest of its stack. '
+                + 'Prefer adding the whole stack.">(part of stack ' + esc(member) + ')</span>';
+        }
         return $('<li class="vcm-dep">' +
             '<span class="vcm-handle" title="Drag to reorder">&#9776;</span>' +
-            '<span class="vcm-dep-name">' + esc(dep.container) + (known ? '' : ' <em>(not found)</em>') + '</span>' +
+            '<span class="vcm-dep-name">' + depLabel({ kind: kind, name: name }) +
+                (known ? detail : ' <em>(not found)</em>') + '</span>' +
             '<label>stop within <input type="number" class="e-grace" min="1" max="600" step="1" value="' + esc(dep.grace) + '"> s</label>' +
             '<label>then wait <input type="number" class="e-delay" min="0" max="600" step="1" value="' + esc(dep.delay) + '"> s</label>' +
             // Unraid's own warning mark, as on its Docker and Main pages.
             (why.length ? '<span class="vcm-dep-alone" title="' + esc(whyLong.join(' ')) +
                      '"><i class="fa fa-warning orange-text"></i> ' + esc(why.join(', ')) + '</span>' : '') +
             '<a href="#" class="vcm-dep-remove" title="Remove">&#10005;</a>' +
-            '</li>').attr('data-container', dep.container);
+            '</li>').attr({ 'data-kind': kind, 'data-name': name });
+    }
+
+    /** The edit panel's dependents as the engine saves them, in list order. */
+    function depsInPanel() {
+        return $('#e-deps li').map(function () {
+            var d = {};
+            d[$(this).attr('data-kind')] = $(this).attr('data-name');
+            d.grace = wholeInt($(this).find('.e-grace').val());
+            d.delay = wholeInt($(this).find('.e-delay').val());
+            return d;
+        }).get();
+    }
+
+    /** "name" or "name (stack)", for summaries. */
+    function depPlain(d) {
+        return d.stack ? d.stack + ' (stack)' : d.container;
     }
 
     // Keyfile lists: '#e-keyfiles' in the edit panel, '#vcm-keyfiles' in the
@@ -1487,12 +1549,35 @@
         return paths;
     }
 
+    /**
+     * The "Add" list: stacks first (DOC-10), then containers, each in its own
+     * group. A value is "stack:<name>" or "container:<name>".
+     */
     function depChoices() {
-        var used = $('#e-deps li').map(function () { return $(this).attr('data-container'); }).get();
-        var free = (options.containers || []).filter(function (c) { return used.indexOf(c) < 0; });
-        $('#e-dep-choice').html(free.length
-            ? free.map(function (c) { return '<option>' + esc(c) + '</option>'; }).join('')
-            : '<option value="">(no other containers)</option>');
+        var used = $('#e-deps li').map(function () {
+            return $(this).attr('data-kind') + ':' + $(this).attr('data-name');
+        }).get();
+        var stacks = (options.stacks || []).map(function (s) { return s.name; })
+            .filter(function (s) { return used.indexOf('stack:' + s) < 0; });
+        // Containers inside a stack only when asked for (DOC-10): the whole
+        // stack is almost always the right choice.
+        var members = $('#e-dep-members').is(':checked');
+        var free = (options.containers || []).filter(function (c) {
+            return used.indexOf('container:' + c) < 0 && (members || !stackOf(c));
+        });
+        var html = '';
+        if (stacks.length) {
+            html += '<optgroup label="Compose stacks">' + stacks.map(function (s) {
+                return '<option value="stack:' + esc(s) + '">' + esc(s) + '</option>';
+            }).join('') + '</optgroup>';
+        }
+        if (free.length) {
+            html += '<optgroup label="Containers">' + free.map(function (c) {
+                return '<option value="container:' + esc(c) + '">' + esc(c)
+                    + (stackOf(c) ? ' (in stack ' + esc(stackOf(c)) + ')' : '') + '</option>';
+            }).join('') + '</optgroup>';
+        }
+        $('#e-dep-choice').html(html || '<option value="">(nothing else to add)</option>');
     }
 
     /**
@@ -1524,9 +1609,10 @@
     function depsAlone() {
         $('#e-deps-alone').prop('hidden', !$('#e-deps .vcm-dep-alone').length).html(
             '<i class="fa fa-warning orange-text"></i> Marked dependents start on their own and can run before the volume is mounted. They then write into '
-            + 'memory instead of the volume, and <b>the volume can\'t be mounted there afterwards</b>. On the Docker '
-            + 'tab, switch off autostart and set the restart policy to "no" or "on-failure"; this plugin starts them '
-            + 'after the mount.');
+            + 'memory instead of the volume, and <b>the volume can\'t be mounted there afterwards</b>. For a container, '
+            + 'switch off autostart on the Docker tab and set the restart policy to "no" or "on-failure". For a stack, '
+            + 'switch off its autostart in Compose Manager and avoid "restart: always". This plugin starts them after the '
+            + 'mount, and stops one that runs while the volume is locked within a minute.');
     }
 
     function updateSummaries() {
@@ -1550,7 +1636,7 @@
         if ($('#e-ro').is(':checked')) { unlock.push('read-only'); }
         $('#s-unlock').text(unlock.join(', ') + ($('#e-hidden').is(':checked') ? ' · hidden volume' : '') +
                             ($('#e-idle').is(':checked') ? ' · locks after ' + $('#e-idle-min').val() + ' min idle' : ''));
-        var deps = $('#e-deps li').map(function () { return $(this).attr('data-container'); }).get();
+        var deps = depsInPanel().map(depPlain);
         $('#s-deps').text(deps.length ? deps.join(', ') : 'none');
         // Seen also while the section is closed (DOC-7).
         if ($('#e-deps .vcm-dep-alone').length) {
@@ -1710,6 +1796,7 @@
 
             $('#e-deps').empty();
             (v.dependents || []).forEach(function (d) { $('#e-deps').append(depItem(d)); });
+            $('#e-dep-members').prop('checked', false);   // off each time the panel opens
             depChoices();
 
             $('#e-remove, #e-apply').toggle(!!editing);
@@ -1759,13 +1846,7 @@
             });
             v.share = { export: $('#e-export').val(), users: users };
         }
-        var deps = $('#e-deps li').map(function () {
-            return {
-                container: $(this).attr('data-container'),
-                grace: wholeInt($(this).find('.e-grace').val()),
-                delay: wholeInt($(this).find('.e-delay').val())
-            };
-        }).get();
+        var deps = depsInPanel();
         if (deps.length) { v.dependents = deps; }
         return v;
     }
@@ -1922,7 +2003,7 @@
                 if (e.key === 'Escape') { $('#vcm-cancel').trigger('click'); return; }
                 trapTab(e, $('#vcm-modal'));
             } else if ($('#vcm-info').length && !$('#vcm-info').prop('hidden')) {
-                if ($('.sweet-alert.visible').length) { return; }
+                if ($('.sweet-alert.showSweetAlert').length) { return; }
                 if (e.key === 'Escape') { closeInfo(); return; }
                 trapTab(e, $('#vcm-info'));
             }
@@ -1930,14 +2011,26 @@
 
         // The edit panel.
         $('#vcm-edit-form').on('input change', function (e) {
+            // Only changes what the Add list shows; nothing to save.
+            if (e.target.id === 'e-dep-members') { depChoices(); return; }
+            // Choosing in the Add list changes nothing until Add is pressed.
+            if (e.target.id === 'e-dep-choice') { return; }
             if (e.target.id === 'e-file') { suggestName(); }
             markDirty();
             toggleFields();
         });
         $('#e-dep-add').on('click', function () {
-            var container = $('#e-dep-choice').val();
-            if (!container) { return; }
-            $('#e-deps').append(depItem({ container: container, grace: 10, delay: 0 }));
+            var choice = $('#e-dep-choice').val() || '';
+            var cut = choice.indexOf(':');
+            if (cut < 1) { return; }
+            var dep = { grace: 10, delay: 0 };
+            if (choice.slice(0, cut) === 'stack') {
+                dep.stack = choice.slice(cut + 1);
+                dep.grace = 30;   // all services together (DOC-10)
+            } else {
+                dep.container = choice.slice(cut + 1);
+            }
+            $('#e-deps').append(depItem(dep));
             depChoices();
             markDirty();
             updateSummaries();
