@@ -1,7 +1,7 @@
 <?xml version="1.0" standalone="yes"?>
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "veracrypt.mount">
-<!ENTITY author    "bentrop">
+<!ENTITY author    "csb">
 <!ENTITY version   "2026.12.10">
 <!ENTITY sha256    "655eb81a644ec39f53834ddf3ad1c14d435d34d607e04aa93125b5a822a29abc">
 <!ENTITY launch    "Settings/VeraCryptMount">
