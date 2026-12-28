@@ -12,9 +12,11 @@
   <Beta>true</Beta>
   <ExtraSearchTerms>veracrypt truecrypt encryption encrypted container cryptsetup mount</ExtraSearchTerms>
   <Screenshot>https://raw.githubusercontent.com/bentrop/unraid-veracrypt-mount/main/docs/images/volumes-tab.png</Screenshot>
-  <Screenshot>https://raw.githubusercontent.com/bentrop/unraid-veracrypt-mount/main/docs/images/dashboard-tile.png</Screenshot>
+  <Screenshot>https://raw.githubusercontent.com/bentrop/unraid-veracrypt-mount/main/docs/images/edit-volume.png</Screenshot>
+  <Screenshot>https://raw.githubusercontent.com/bentrop/unraid-veracrypt-mount/main/docs/images/volume-info.png</Screenshot>
   <Screenshot>https://raw.githubusercontent.com/bentrop/unraid-veracrypt-mount/main/docs/images/mount-dialog.png</Screenshot>
-  <Overview>Unlock and mount VeraCrypt (and TrueCrypt) container files from your shares with the cryptsetup Unraid already includes - no extra software. Password, PIM, keyfiles and hidden volumes; FAT, exFAT, NTFS, ext4, XFS and Btrfs inside.[br][br]
-Per-user SMB shares for mounted volumes, Docker containers that start after their volume is mounted and stop before it is dismounted, lock when idle, a Dashboard tile and a section on the Main page. Volumes are dismounted cleanly before the array stops or the server shuts down.[br][br]
-The password reaches cryptsetup through standard input only and is never stored or logged; HTTPS is required to mount by default. Beta: try it with a copy of a volume first and keep backups.</Overview>
+  <Screenshot>https://raw.githubusercontent.com/bentrop/unraid-veracrypt-mount/main/docs/images/dashboard-tile.png</Screenshot>
+  <Overview>Open your VeraCrypt (and TrueCrypt) container files right on your server and use them like any other folder. The plugin works with the cryptsetup that Unraid already includes, so there is nothing else to install. It supports passwords, PIMs, keyfiles and hidden volumes, with FAT, exFAT, NTFS, ext4, XFS or Btrfs inside.[br][br]
+Share a mounted volume over the network and choose who may use it. Let Docker containers and Compose stacks start once their volume is mounted and stop before it is dismounted. Volumes can lock themselves when idle and give unused space back to the disk (TRIM, for exFAT and Linux file systems). Before the array stops or the server shuts down, they are dismounted cleanly. Mount and dismount from the Volumes page, the Dashboard or the Main page.[br][br]
+Your password is never stored or logged, and by default mounting needs a secure (HTTPS) connection. The plugin is in beta: please try it with a copy of a volume first, and keep backups of anything you care about.</Overview>
 </Plugin>
