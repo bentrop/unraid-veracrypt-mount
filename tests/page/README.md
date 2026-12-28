@@ -10,6 +10,7 @@ page and its script are the real ones from `src/`, only the engine is pretended.
 | `checks.js` | The checks: what the page shows and sends |
 | `run.html` | Runs them at several widths, light and dark, and checks that the table's columns keep their widths |
 | `firefox.sh` | Runs `run.html` in a Firefox without a window |
+| `shots.py` | Takes the screenshots in `docs/images`, with made-up volumes |
 
 ## Unraid's style files
 
@@ -20,6 +21,9 @@ own server into `.cache/webGui`, which Git ignores (`tower` stands for your serv
 mkdir -p .cache/webGui/javascript
 scp -r root@tower:/usr/local/emhttp/webGui/styles .cache/webGui/
 scp root@tower:/usr/local/emhttp/webGui/javascript/{dynamix.js,jquery.filetree.js} .cache/webGui/javascript/
+# only for the screenshots:
+mkdir -p .cache/webGui/sheets
+scp root@tower:/usr/local/emhttp/plugins/dynamix/sheets/{DashStats,ArrayOperation}.css .cache/webGui/sheets/
 ```
 
 ## Running it
@@ -38,3 +42,8 @@ python tests/page/serve.py            # stop it with Ctrl+C
 - Faster: `/run.html?part1`, `?part2` and `?part3` are a third each. Side by side each needs its
   own server, for example `python tests/page/serve.py 48232` and
   `PORT=48232 bash tests/page/firefox.sh part2`.
+
+## The screenshots
+
+`python tests/page/shots.py` takes all pictures of the README again (half a minute, with Edge;
+another Chromium browser can be named). Look at each one before you commit it.

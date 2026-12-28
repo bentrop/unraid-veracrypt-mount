@@ -16,21 +16,30 @@ Windows, just not on both at once.
 
 ## Screenshots
 
-The Volumes tab: shares, dependent containers, usage and the time left before an idle
-volume is locked.
+The Volumes tab: shares, dependent containers and stacks, usage, how much a volume file
+really takes up, and the time left before an idle volume is locked.
 
 ![The Volumes tab](docs/images/volumes-tab.png)
+
+Each volume has its own settings: what unlocking needs, lock when idle, TRIM, who may use
+the share, and what runs only while the volume is mounted.
+
+<img src="docs/images/edit-volume.png" width="720" alt="The settings of a volume">
+
+The information window shows the details, what TRIM has freed, and frees more at once.
+
+<img src="docs/images/volume-info.png" width="560" alt="The information window of a volume">
+
+Mounting a volume that needs a PIM and a keyfile.
+
+<img src="docs/images/mount-dialog.png" width="440" alt="The mount dialog">
 
 The Dashboard tile and the section on the Main page, each with a lock that mounts and
 dismounts.
 
-![The Dashboard tile](docs/images/dashboard-tile.png)
+<img src="docs/images/dashboard-tile.png" width="600" alt="The Dashboard tile">
 
 ![The section on the Main page](docs/images/main-page.png)
-
-Mounting a volume that needs a PIM and a keyfile.
-
-![The mount dialog](docs/images/mount-dialog.png)
 
 ## Features
 
