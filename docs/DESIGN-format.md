@@ -61,6 +61,7 @@ A hidden volume the plugin was never told about cannot be detected. The dialog s
   which begins after it.
 - The new top folder goes to `nobody:users` with `0777`, as FS-6 does on request. It is
   empty, so nobody's permissions are changed.
+- A stop of the array or of Docker ends formatting at once, so that the disks are not held up.
 - If formatting is cut off, the volume is locked again and no longer looks empty. The message
   then says to create it again in VeraCrypt; there was nothing in it.
 

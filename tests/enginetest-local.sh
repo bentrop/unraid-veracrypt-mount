@@ -288,6 +288,17 @@ open_new --format btrfs
 same '["mkfs.btrfs -q -K /dev/mapper/vcm-new"]' "$(php -r 'echo json_encode(file("/run/t/mkfs.log", FILE_IGNORE_NEW_LINES), JSON_UNESCAPED_SLASHES);')" "Btrfs: the same"
 same '[4,"format_failed",true,"yes"]' "$(got '[$a["code"], $a["details"]["reason"], str_contains($a["error"], "no space"), "'"$(locked)"'"]')" "a tool that fails: its message, and locked"
 
+echo "--- format: the array is stopped meanwhile"
+truncate -s 0 "$new"; truncate -s 400M "$new"
+echo 'touch /run/t/formatting; exec sleep 20' > /run/t/mkfs.xfs.fake
+begun=$(date +%s)
+open_new --format xfs & one=$!
+for _ in $(seq 100); do [ -e /run/t/formatting ] && break; sleep 0.1; done
+"$E" cancel-unlock --array-stop > /dev/null; wait "$one"
+same '["format_failed",true,"yes"]' "$(got '[$a["details"]["reason"], str_contains($a["error"], "being stopped"), "'"$(locked)"'"]')" "formatting is ended, and the volume locked"
+same true "$([ $(($(date +%s) - begun)) -lt 10 ] && echo true)" "at once"
+rm -f /run/vcmount/stop /run/t/mkfs.xfs.fake /run/t/formatting
+
 echo "--- format: from the page, and without saving"
 noise 64M
 free_loops

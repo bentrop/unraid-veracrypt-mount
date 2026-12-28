@@ -170,13 +170,15 @@ function make_filesystem(string $device, string $format): void
         throw format_fail('Unlocking took so long that there was no time left for formatting. Nothing was changed.',
             'format_failed');
     }
-    $r = run($command, fitting(FORMAT_TIMEOUT, 15));
+    // A stop of the array ends it: the volume is empty, and must not hold up the disks.
+    $r = run($command, fitting(FORMAT_TIMEOUT, 15), give_way: true);
     $made = $r['code'] === 0 ? run([program('blkid'), '-p', '-o', 'value', '-s', 'TYPE', $device], TOOL_TIMEOUT) : null;
     if ($made !== null && trim($made['out']) === $format) {
         return;
     }
     throw format_fail("Formatting with $label did not work"
-        . ($r['timed_out'] ? ': it took too long and was stopped.' : '.')
+        . ($r['timed_out'] ? ': it took too long and was stopped.'
+            : ($r['gave_way'] ? ': it was ended, because the array, Docker or this action is being stopped.' : '.'))
         . (trim($r['err']) === '' ? '' : "\n" . trim($r['err']))
         . "\nIf the volume no longer counts as empty now, create it again in VeraCrypt: there was nothing in it.", 'format_failed');
 }
