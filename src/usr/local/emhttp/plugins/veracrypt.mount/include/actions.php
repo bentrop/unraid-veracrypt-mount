@@ -25,6 +25,11 @@ const VCM_MAX_KEYFILES = 8;
 
 // Seconds the engine may take. It stops cryptsetup itself after 180.
 const VCM_TIMEOUT = 300;
+// Actions that are never cut off: ended half-way, a dismount leaves the share
+// closed and some dependents stopped while the volume stays mounted. Grace
+// periods may be up to 600 seconds each, so one can outlast the web request.
+// The engine then finishes on its own and the page waits for the result.
+const VCM_FINISHES_ALONE = ['dismount', 'dismount-force', 'dismount-all'];
 // Seconds between asking a timed-out engine to stop and ending it (as the
 // engine's own KILL_GRACE for the programs it starts, plus a little).
 const VCM_KILL_GRACE = 8;
@@ -79,7 +84,8 @@ function vcm_handle(#[\SensitiveParameter] array &$post, bool $https, string $en
     $name = is_string($post['name'] ?? null) ? $post['name'] : '';
     $stdin = null;
 
-    $needs_name = ['status', 'info', 'fix-top', 'fix-permissions', 'mount', 'mount-once', 'dismount', 'dismount-force'];
+    $needs_name = ['status', 'info', 'fix-top', 'fix-permissions', 'mount', 'mount-once', 'dismount', 'dismount-force',
+                   'trim'];
     if (in_array($action, $needs_name, true) && !preg_match(VCM_NAME, $name)) {
         return vcm_refuse('That is not a valid volume name.');
     }
@@ -235,6 +241,10 @@ function vcm_handle(#[\SensitiveParameter] array &$post, bool $https, string $en
         case 'fix-permissions':
             $args = [$action, $name];
             break;
+        case 'trim':
+            // Only started here; the list shows how far it is.
+            $args = ['trim', $name, '--start'];
+            break;
         case 'config':
             $args = ['config'];
             break;
@@ -260,7 +270,7 @@ function vcm_handle(#[\SensitiveParameter] array &$post, bool $https, string $en
     }
 
     $args[] = '--json';
-    $answer = vcm_run($engine, $args, $stdin);
+    $answer = vcm_run($engine, $args, $stdin, in_array($action, VCM_FINISHES_ALONE, true));
     $stdin = null;   // vcm_run() has already cleared it through the reference
     return $answer;
 }
@@ -298,8 +308,12 @@ function vcm_refuse(string $message): array
  * reads it, every write is checked, and an engine that stops reading or
  * answering cannot hold this web request. If the engine ends early (for
  * example a refused save), the rest of the input is dropped quietly.
+ *
+ * With $finishes_alone the engine is not stopped at the time limit: it goes on
+ * without this request, and the answer says so ("still_running").
  */
-function vcm_run(string $engine, array $args, #[\SensitiveParameter] ?string &$stdin = null): array
+function vcm_run(string $engine, array $args, #[\SensitiveParameter] ?string &$stdin = null,
+                 bool $finishes_alone = false): array
 {
     $command = array_merge(['/usr/bin/php', $engine], $args);
     $spec = [
@@ -333,6 +347,12 @@ function vcm_run(string $engine, array $args, #[\SensitiveParameter] ?string &$s
             }
             $stdin = null;   // through the reference, the caller's copy too (audit 2026-11-27c S6)
             fclose($pipes[1]);
+            if ($finishes_alone) {
+                // No proc_close(): it would wait. The engine prints its answer
+                // only at the very end, so the closed pipe disturbs nothing.
+                return ['ok' => false, 'code' => 1, 'timed_out' => true, 'still_running' => true,
+                        'error' => 'The dismount takes long and is still running.'];
+            }
             vcm_stop($process);
             // It may have done part of the work (mounted, but not all
             // dependents started; one of several volumes dismounted). The

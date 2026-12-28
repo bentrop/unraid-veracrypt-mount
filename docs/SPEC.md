@@ -88,7 +88,10 @@ Nothing needs to be installed on the server.
   option.
 - **VOL-4 (Agreed)** A per-volume **read-only** switch. Reason: `cryptsetup` has no
   hidden-volume protection, so an outer volume mounted read-write can overwrite the
-  hidden volume inside it. The UI must explain this next to the switch.
+  hidden volume inside it. The UI must explain this next to the switch. If a saved volume
+  opens the hidden volume in the same file, Edit and the mount dialog warn while the outer one
+  is not read-only (2026-12-27). It is a warning, not a refusal, and compares only paths:
+  the page does not notice a link to the same file.
 - **VOL-5 (Agreed)** **Mount without saving**: pick a file, enter the credentials, mount.
   Nothing about this volume is written to the configuration or to any log. Accepted
   limits: no Docker rules can be attached, and a running server visibly has it mounted.
@@ -102,6 +105,34 @@ Nothing needs to be installed on the server.
   not Unraid's share layer. Keep the `/mnt/user` path; look again only for a volume on
   a fast pool (NVMe), where the share layer may matter. A pool path also changes when
   the mover moves the file, so it would need care.
+- **VOL-9 (Agreed, built 2026-12-27)** Per volume, "Give free space back to the disk
+  (TRIM)": the volume file gives up the space of files deleted inside the volume. Off by
+  default. It works by itself, without a User Script or a schedule: when the volume was
+  not used for 3 minutes, before the idle lock, and for up to 20 seconds when
+  dismounting ("Dismount all": 20 seconds in total). **Free space now** in the
+  information window and `vcmount trim <name>` do it at once. Never at a forced
+  dismount, an array stop or a shutdown, and never during a parity check if the file lies
+  on the array. Any other action goes first. Only the size of the file on the disk decides
+  whether something was freed.
+  - Never together with "hidden volume", which it would destroy: refused for one saved
+    volume, for two saved volumes with the same file, for "Mount a file once", and for a file that
+    is still open with TRIM, until it is dismounted. A hidden
+    volume the plugin was never told about cannot be detected, so the page asks before
+    TRIM is switched on, and again when another volume file is chosen. Never for a
+    read-only volume or one mounted once (VOL-5). A volume is never mounted with `discard`.
+  - ext2/3/4, XFS, Btrfs and exFAT. Not FAT32 (T5, changed 2026-12-27), and not NTFS until
+    Unraid has the new driver `ntfs` (FS-2). The unlocked device of such a volume refuses
+    all trims, also those of other programs.
+  - The page shows what the file takes up on the disk and what could be freed, and warns
+    when the disk is nearly full and the file could still grow by more than what is left.
+  - Design: `docs/DESIGN-trim.md`.
+  - **Passed** on Bob: the finished engine with each file system, on the array and on a ZFS
+    pool (2026-12-27, `scripts/trimtest.sh engine`); and by the owner on the page (2026-12-27, commit
+    `0e37cbc`): `throwaway-400-xfs` with **Free space now**, by itself in a quiet moment, and
+    when dismounting, without a noticeable delay; `throwaway-exfat`, trimmed, opens in VeraCrypt
+    on Windows.
+  - **Verify**, on throwaway copies: the mover; the time a slice takes on a large volume; a
+    volume with a cipher chain; a Btrfs pool.
 
 ### 5.2 Credentials and key sources
 
@@ -133,7 +164,9 @@ Nothing needs to be installed on the server.
   available as a fallback. Decide after testing. A newer kernel driver, called plain
   `ntfs` (formerly NTFSPLUS), comes with a working check-and-repair tool. It is not
   part of Unraid 7.4 (kernel 6.18.60, checked 2026-11-15); look again when Unraid moves
-  to a kernel that includes it.
+  to a kernel that includes it. TRIM for NTFS also waits for this driver (agreed
+  2026-12-27): only from Linux 7.2.13 or 7.3 on, where its own trim fault is corrected,
+  and only after tests on throwaway volumes. Until then NTFS is never trimmed.
 - **FS-3 (Agreed)** Mount with the option that rejects file names Windows cannot
   handle (`windows_names`), on by default. Unraid 7.4's `ntfs3` accepts the option
   (tested 2026-11-15 by mounting `throwaway-ntfs` with the engine) and really rejects
@@ -323,7 +356,7 @@ Nothing needs to be installed on the server.
   accepted changes nothing: the mount completes. Ctrl+C, a closed terminal and a stop
   signal (also the page's own time limit) are caught during the password check and end
   cryptsetup the same way; otherwise it would run on alone, since it ignores them until
-  its key derivation ends. While the check runs, `/run/vcmount/unlocking` holds its
+  its key derivation ends. While a mount looks at volume files and while the check runs, `/run/vcmount/unlocking` holds its
   start time and its random ID (no name, no path). A mount that finds the engine busy says at once what
   is running and, for another unlock, offers to stop it, instead of waiting with its
   own timer. Needs a short separate review (SEC-9).
@@ -411,6 +444,10 @@ The design is in `docs/DESIGN-engine.md`.
 - FAT32, exFAT and NTFS carry no Unix permissions; some Docker applications (databases
   especially) will not run from them.
 - exFAT has no journal and is the more fragile choice after a power cut.
+- TRIM (VOL-9): the holes in the volume file show how much of the volume is in use, and
+  where. Nobody can detect a hidden volume the plugin was not told about, so it can only
+  ask. A file with holes can run into a full disk, and writing inside the volume then
+  fails. The accepted limits of the way it is built are in `docs/DESIGN-trim.md`, section 8.
 - Over plain HTTP the volume password crosses the LAN unencrypted.
 - TrueCrypt volumes (TC-1) are tested only with cryptsetup's sample volumes: of its 63
   TrueCrypt samples, 53 (plain, hidden, keyfiles, every hash, XTS, LRW and single
@@ -908,6 +945,20 @@ throwaway containers from `alpine:3.21`, run with `scripts/enginetest.sh`).**
   in Unraid, and a real shutdown or reboot. The last is deferred until the plugin
   installs as a package: the hooks live in RAM and a reboot wipes them.
 
+**Local tests (2026-12-27, on the development PC, nothing on Bob).**
+
+- `scripts/localtest.sh` (new; needs no server and no password): volumes built from real
+  device-mapper devices in a WSL Ubuntu. Before the fixes 11 checks failed, after them
+  all passed: a volume with a cipher chain is listed once and its file is found (it was
+  listed three times); "dismount --all" reports each volume once; the file shown is the
+  open one; a dismount that outlasts the web request is finished (a single one was cut
+  off with the volume still mounted).
+- The Volumes tab with Unraid's own styles and a pretend engine, at phone, tablet and
+  desktop width, light and dark: all checks passed.
+- Tried on Bob by the owner the same day (pages and engine copied to RAM): fine on the
+  desktop.
+- Still open: the pages on a real phone, and a real VeraCrypt volume with a cipher chain.
+
 ## 11. Later
 
 - Key sources: network-fetched key; TPM-sealed secret.
@@ -956,3 +1007,18 @@ throwaway containers from `alpine:3.21`, run with `scripts/enginetest.sh`).**
 | 2026-11-27 | Default grace period of a new dependent lowered from 60 to 10 seconds, as Docker's own `docker stop`; a dependent that needs longer is killed and reported, so it can be raised. DOC-7 built; DOC-6 later. |
 | 2026-12-10 | Compose stacks as dependents (DOC-10): whole stacks; Compose Manager Plus fully, any other compose tool through Docker's labels (existing containers only); follow each stack's "wait until healthy" setting; `stop`, not `down`; Compose Manager autostart is only warned about, never changed; stack grace period 30 s. Containers inside a stack are offered only behind a checkbox in the Add list. |
 | 2026-12-10 | Audit 2026-12-10 (docs/AUDIT-2026-12-10.md) fixed: stack commands run as a process group of their own and are ended as a whole; a starting stack gives way to a stop of Docker or the array; mounts from the page and the Docker-start hook pass a time limit that a stack's wait until healthy fits into; every value from Compose Manager's command builder is checked; two stack folders claiming one project are refused; restarting and paused containers count as running; mounted wins when a stack and one of its containers belong to different volumes. Enter in the force dialog no longer forces. |
+| 2026-12-27 | Code review and UI polish: cipher chains, the open file, long dismounts, narrow screens, "show password", display names in dialogs, "2 of 4" for Mount all. |
+| 2026-12-27 | TRIM must work fully inside the plugin and fit volumes that are mounted only now and then: no User Script and no fixed weekly schedule. Design agreed the same day (`docs/DESIGN-trim.md`, T1 to T3); tests on Bob come before building. |
+| 2026-12-27 | Fixed: in Firefox the first column of the Volumes tab changed its width when the mouse moved over the table. Rows with only a message span the table's real number of columns. |
+| 2026-12-27 | TRIM tests on Bob: works for XFS, exFAT, FAT32, ext4 and Btrfs. Linux's `ntfs3` driver destroys data when it trims, so NTFS is left out of the first version and never mounted with `discard` (`docs/DESIGN-trim.md`, section 9). |
+| 2026-12-27 | TRIM for NTFS waits for the new kernel driver `ntfs` (FS-2). The way over `ntfsresize` passed a short test on Bob but is not built. NTFS volumes in a file with holes still reuse deleted space (`docs/STUDY-ntfs-trim.md`, section 9). |
+| 2026-12-27 | TRIM built (VOL-9), with T5: FAT32 is trimmed only while dismounting and switched to read-only, because Linux's FAT driver can wipe a file that is written during a trim. Accepted: a container that sees a volume only through a folder above it (such as `/mnt`) does not prevent the trim when dismounting, or such volumes would never be trimmed. |
+| 2026-12-27 | TRIM belongs to one volume file: choosing another file for a volume that has it on asks the question about a hidden volume again before saving. |
+| 2026-12-27 | After the final code review: TRIM and a hidden volume of the same file also exclude each other across two saved volumes and for "Mount a file once"; "Free space now" takes at most 10 minutes; after a fault there is no automatic trim for 25 hours, longer than the longest idle lock. |
+| 2026-12-27 | Hidden volumes: the log never mentions one; Edit and the mount dialog warn (no refusal) when the outer volume of a saved hidden one can be written to; the README explains snapshots and old copies. Mount options in two groups, "To unlock" and "While mounted"; all texts reviewed for clarity. |
+| 2026-12-27 | Audit of TRIM by Neon (`docs/AUDIT-2026-12-27.md`), every finding tried out: six fixed (a hidden volume whose file is reached by a hard link outside the shares, a ZFS pool that hangs, a warning in a closed section, use of a volume while a disk is silent, a wrong text, a list that waited for a silent disk). One was wrong (a long dismount does not hold up the page). Open was FAT32, which `fstrim -a` in somebody's own script reaches while it is mounted. |
+| 2026-12-27 | TRIM for FAT32 taken out (T5, the owner): blocking other programs would also block the trim before the dismount. The README says that it can be asked for. |
+| 2026-12-28 | Notification when the disk of a mounted volume is nearly full and its file can still grow, with or without TRIM (LIFE-9, the owner). Tried before: what is written to a volume on a full disk can be lost although the program was told it was saved. |
+| 2026-12-28 | The version after the audit tested on the server with temporary copies (`scripts/trimtest.sh engine`), on the array and on a ZFS pool: all checks passed. New there: a file reached by a hard link and by a second place outside the shares is recognised, FAT32 and NTFS refuse `fstrim`, and the full-disk warning looks at the right disk. |
+| 2026-12-28 | Second audit (`docs/AUDIT-2026-12-28.md`): ready for release, two small findings, both fixed, and two more found while checking them. (1) Without its place on the disk, two files in a share mounted elsewhere counted as one. (2) The TRIM setting did not name FAT32. (3) A hard link was not recognised if a folder of a share with an umlaut in its name is mounted a second time: `findmnt` writes such names differently, so the engine reads the kernel's mount table itself. (4) The minute check and the list waited for ever for the size of a volume file on a network drive that does not answer (tried with a FUSE mount without a program); now 3 seconds, by a program that can be ended. |
+| 2026-12-28 | The version after the second audit tested on the server (`scripts/trimtest.sh engine`), on the array and on a ZFS pool: all checks passed, now also with the folder of a share mounted in a place with an umlaut in its name. |

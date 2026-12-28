@@ -22,3 +22,6 @@ $RECYCLE.BIN/
 
 # Personal instructions for Claude Code (owner only, see CLAUDE.md)
 CLAUDE.local.md
+
+# Copies of files that are not ours, such as Unraid's styles for tests/page
+.cache/

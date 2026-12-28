@@ -2,8 +2,8 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "veracrypt.mount">
 <!ENTITY author    "csb">
-<!ENTITY version   "2026.12.10">
-<!ENTITY sha256    "655eb81a644ec39f53834ddf3ad1c14d435d34d607e04aa93125b5a822a29abc">
+<!ENTITY version   "2026.12.27">
+<!ENTITY sha256    "caa5ad660c600280ccb4c72286691c4f85f71e0b57ff1c1a1e1bef307e5d0ac2">
 <!ENTITY launch    "Settings/VeraCryptMount">
 <!ENTITY gitURL    "https://github.com/bentrop/unraid-veracrypt-mount">
 <!ENTITY pluginURL "https://raw.githubusercontent.com/bentrop/unraid-veracrypt-mount/main/plugin/&name;.plg">
@@ -22,6 +22,18 @@ removepkg, so every file it brings is also taken away again.
 
 <CHANGES>
 ##VeraCrypt Mount
+
+###2026.12.27
+- New: give free space back to the disk (TRIM), switched on per volume. A volume file then takes up only what is really in it. It works by itself when a volume is not used for 3 minutes and when you dismount it, or at once with "Free space now". For ext2/3/4, XFS, Btrfs and exFAT. Not for NTFS, which has to wait for a new Linux driver, and not for FAT32. Never switch it on for a file that also holds a hidden volume, it would be destroyed. Please read "Giving free space back" in the README first.
+- TRIM is new and off until you switch it on. Not tested yet: very large volumes, volumes with several ciphers, Btrfs pools, and Unraid's mover moving the file meanwhile.
+- Fixed: a volume with several ciphers (such as AES-Twofish) is listed once, not once per cipher.
+- Fixed: a dismount that takes longer than the web page waits is finished, not cut off halfway.
+- Fixed: the file shown for a mounted volume is the one that is really open.
+- Fixed: the columns of the Volumes page no longer jump in Firefox when the mouse moves.
+- New: a notification when the disk of a mounted volume is nearly full and its file can still grow. What is written to the volume then could be lost.
+- Hidden volumes: Edit and the mount dialog warn if the outer volume of a hidden one can be written to, and the log never mentions a hidden volume. A hidden volume is also recognised if its file is reached by a hard link outside the shares or by a folder mounted a second time. New README section on hidden volumes.
+- Edit volume: the mount options are in two groups, and texts on all pages are shorter and clearer.
+- Volumes page: easier to read on a phone, "show password", and "2 of 4" while mounting several volumes.
 
 ###2026.12.10
 - New: Docker Compose stacks as dependents. Add a whole stack; it starts and stops with its volume like a container. Works with any compose tool through Docker; with Compose Manager Plus it gets full support (stacks brought back if removed, its "wait until healthy" setting, its page kept up to date). Single containers inside a stack can still be added (tick "Show the containers inside stacks too").
@@ -123,7 +135,7 @@ echo ""
 E=/usr/local/emhttp/plugins/&name;/scripts/vcmount
 set -- /dev/mapper/vcm-*
 if [ -e "$1" ] || [ -L "$1" ]; then
-  echo "Not removed: $# volume(s) still unlocked or mounted. Dismount all volumes first (Dismount all on the Volumes tab), then remove the plugin again."
+  echo "Not removed: at least one volume is still unlocked or mounted. Dismount all volumes first (Dismount all on the Volumes tab), then remove the plugin again."
   exit 1
 fi
 if [ -x "$E" ] &amp;&amp; "$E" busy --json 2&gt;/dev/null | grep -q "\"busy\":true"; then

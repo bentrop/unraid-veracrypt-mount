@@ -39,7 +39,7 @@ jobs:
         run: |
           set -e
           dir=src/usr/local/emhttp/plugins/veracrypt.mount
-          for f in "$dir/scripts/vcmount" "$dir"/include/*.php "$dir"/*.page; do php -l "$f"; done
+          for f in "$dir/scripts/vcmount" "$dir/scripts/trim.php" "$dir"/include/*.php "$dir"/*.page; do php -l "$f"; done
 
       - name: Check the shell scripts, the page scripts and the .plg
         # The hooks run at array stop, where an error would go unnoticed

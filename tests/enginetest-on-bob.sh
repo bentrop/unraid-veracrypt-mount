@@ -666,13 +666,13 @@ EOF
 
 stop-prepare)
     step "The two hooks, the engine and the test configuration must be installed"
-    for f in event/stopping_docker event/unmounting_disks scripts/vcmount scripts/volumes.dev.json; do
+    for f in event/stopping_docker event/unmounting_disks scripts/vcmount scripts/trim.php scripts/volumes.dev.json; do
         if [ ! -f "$PLUGIN_DIR/$f" ]; then
             echo "Stopped: $PLUGIN_DIR/$f is missing. Run scripts/deployhook.sh install first. Nothing was done."
             exit 1
         fi
     done
-    good "all four files are there"
+    good "all five files are there"
 
     step "Create two throwaway containers that only sleep"
     # With --init the container stops when asked. Without it, it ignores the

@@ -34,6 +34,7 @@ stage_tests() {
     rm -rf "$dest"
     mkdir -p "$dest"
     for f in "$1"/*; do
+        [ -f "$f" ] || continue   # tests/page is not for the server
         sed "s/@TEST_USER@/$user/g" "$f" > "$dest/$(basename "$f")"
     done
     echo "$dest"

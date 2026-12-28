@@ -24,19 +24,18 @@ $vcm = '/plugins/veracrypt.mount';
 </div>
 
 <div id="vcm-http-warning" class="vcm-warning" hidden>
-  This page was opened over plain HTTP. A password typed here travels unencrypted
-  over your network. Open the page over HTTPS, or unlock over SSH with <code>vcmount</code>.
+  This page was opened over HTTP, so a password typed here crosses your network unencrypted.
+  Open the page over HTTPS, or unlock over SSH with <code>vcmount</code>.
 </div>
 
 <!-- PRIV-3: shown while File Activity is installed and lacks exclusions for
      the volumes. Filled by js/vcmount.js from "vcmount privacy". -->
 <div id="vcm-privacy" class="vcm-warning" hidden>
   <p><strong>File Activity can record the names of the files on your volumes.</strong>
-     It is installed and does not yet leave out <span id="vcm-privacy-folders"></span>.
-     Add the line below as <strong>one</strong> exclusion under
-     <a href="/Tools/FileActivity">Tools &rsaquo; File Activity</a>, tab Settings. It covers
-     every volume, so it can replace exclusions you added for them before.
-     This warning goes away once File Activity leaves out every folder.</p>
+     That plugin does not exclude <span id="vcm-privacy-folders"></span> yet. Add the line below as
+     <strong>one</strong> exclusion under <a href="/Tools/FileActivity">Tools &rsaquo; File Activity</a>,
+     tab Settings. It covers all your volumes and replaces any exclusions you added for them before.
+     This warning then goes away.</p>
   <input type="text" id="vcm-privacy-line" class="vcm-privacy-line" readonly spellcheck="false">
   <input type="button" id="vcm-privacy-copy" value="Copy">
   <span id="vcm-privacy-copied" class="vcm-note" hidden>Copied.</span>
@@ -51,7 +50,7 @@ $vcm = '/plugins/veracrypt.mount';
       <tr><td>Volume</td><td>Share</td><td>Dependents</td><td>Usage</td><td></td></tr>
     </thead>
     <tbody id="vcm-rows">
-      <tr><td colspan="10" class="vcm-empty">Loading&hellip;</td></tr>
+      <tr><td colspan="5" class="vcm-empty">Loading&hellip;</td></tr>
     </tbody>
   </table>
 
@@ -88,39 +87,48 @@ $vcm = '/plugins/veracrypt.mount';
                  placeholder="letters, digits, - and _"></dd>
     </dl>
 
-    <!-- As VeraCrypt's own "Mount Options": read-only belongs with the hidden
-         volume, which on Linux only read-only protects. Every extra is
-         switched on by its box, as in the mount dialog. -->
+    <!-- Two groups: what unlocking needs, and how the volume behaves while it is
+         mounted. Every extra is switched on by its box, as in the mount dialog;
+         what it means stands below it in small text. A box that another one
+         rules out says so in its .vcm-why (applyTrim in js/vcmount.js). -->
     <details class="vcm-fold" id="f-mount">
       <summary>Mount options <span class="vcm-sum" id="s-unlock"></span></summary>
       <dl class="vcm-form">
-        <dt>&nbsp;</dt>
-        <dd class="vcm-optlist">
-          <label class="vcm-check"><input type="checkbox" id="e-ro"> <span>Read-only: nothing on the volume can be
-            changed, here or over the network.</span></label>
-          <label class="vcm-check"><input type="checkbox" id="e-idle"> <span>Lock when idle</span></label>
-          <div id="e-idle-box" class="vcm-sub" hidden>
-            <label>after <input type="number" id="e-idle-min" min="5" max="1440" step="1" value="15"> minutes without reads
-              or writes</label>
-            <span class="vcm-note">Checked once a minute. Its dependents are stopped first; nothing is
-              forced, so a volume with a file still open stays mounted.</span>
-          </div>
-          <label class="vcm-check"><input type="checkbox" id="e-use-keyfiles"> <span>Uses keyfiles</span></label>
+        <dt class="vcm-first-line">To unlock</dt>
+        <dd class="vcm-optlist vcm-first-line">
+          <label class="vcm-check"><input type="checkbox" id="e-use-keyfiles"> <span>Use keyfiles</span></label>
           <div id="e-keyfiles-box" class="vcm-sub" hidden>
             <!-- One field per keyfile, as Unraid's Docker template lists paths. -->
             <div id="e-keyfiles"></div>
             <a href="#" id="e-keyfile-add"><i class="fa fa-fw fa-plus"></i> Add another keyfile</a>
-            <span class="vcm-note">Only the path is saved, never the file's content. A keyfile on this
-              server's own disks does not protect against theft of the whole server; prefer a removable
-              drive.</span>
+            <span class="vcm-note">Only the path is saved. Keep keyfiles on a removable drive if you can: whoever takes
+              the whole server also takes the keyfiles on its disks.</span>
           </div>
-          <label class="vcm-check"><input type="checkbox" id="e-pim"> <span>Ask for a PIM when mounting.
-            The PIM itself is never saved.</span></label>
-          <label class="vcm-check"><input type="checkbox" id="e-hidden"> <span>Open the hidden volume inside
-            this file. Saving this reveals that the file holds one; to avoid that, use
-            <b>Mount a file once</b>.</span></label>
-          <span class="vcm-note">If this file also holds a hidden volume, mount it read-only: Linux cannot
-            protect the hidden one.</span>
+          <label class="vcm-check vcm-check-note"><input type="checkbox" id="e-pim"> <span>Use a PIM
+            <span class="vcm-note">You enter it each time you mount. It is never saved.</span></span></label>
+          <label class="vcm-check vcm-check-note"><input type="checkbox" id="e-hidden"> <span>Open the hidden volume in this file
+            <span class="vcm-note">The saved settings then show that the file holds one. To leave no trace, use
+              <b>Mount a file once</b> instead.</span>
+            <span class="vcm-note vcm-why" hidden></span></span></label>
+        </dd>
+        <dt class="vcm-first-line">While mounted</dt>
+        <dd class="vcm-optlist vcm-first-line">
+          <label class="vcm-check vcm-check-note"><input type="checkbox" id="e-ro"> <span>Read-only
+            <span class="vcm-note">Nothing on the volume can be changed, here or over the network. Tick this if the file
+              also holds a hidden volume: writing to the outer volume can destroy the hidden one.</span>
+            <span class="vcm-note vcm-why" hidden></span></span></label>
+          <p class="vcm-warning" id="e-hidden-warn" hidden></p>
+          <label class="vcm-check"><input type="checkbox" id="e-idle"> <span>Lock when idle</span></label>
+          <div id="e-idle-box" class="vcm-sub" hidden>
+            <label>after <input type="number" id="e-idle-min" min="5" max="1440" step="1" value="15"> minutes without reads
+              or writes</label>
+            <span class="vcm-note">Dependents are stopped first. A volume with an open file stays mounted.</span>
+          </div>
+          <!-- TRIM: ticking it asks about a hidden volume first (js/vcmount.js). -->
+          <label class="vcm-check vcm-check-note"><input type="checkbox" id="e-trim"> <span>Give free space back to the disk (TRIM)
+            <span class="vcm-note">The volume file then shrinks on the disk when you delete files in the volume. Anyone with
+              access to the disk can see how much of the volume is used, and where. Not for FAT32 or NTFS.</span>
+            <span class="vcm-note vcm-why" hidden></span></span></label>
         </dd>
       </dl>
     </details>
@@ -137,14 +145,14 @@ $vcm = '/plugins/veracrypt.mount';
         <thead><tr><th>User</th><th>Access</th></tr></thead>
         <tbody id="e-users"></tbody>
       </table>
-      <p class="vcm-note" id="e-ro-note" style="display:none">The volume is mounted read-only, so every user can at most read. The access set here is kept and applies again when you untick read-only.</p>
-      <p class="vcm-note vcm-share-on">Only users given access can connect. Guests never can, as with Unraid's "Private" share security.</p>
+      <p class="vcm-note" id="e-ro-note" style="display:none">The volume is read-only, so users can only read. The access you choose here is kept and applies again once you untick Read-only.</p>
+      <p class="vcm-note vcm-share-on">Only users you give access can connect, never guests, as with Unraid's "Private" shares.</p>
     </details>
 
     <details class="vcm-fold" id="f-deps">
       <summary>Dependents <span class="vcm-sum" id="s-deps"></span></summary>
-      <p class="vcm-note">Containers and Compose stacks that run only while this volume is mounted. Started top to bottom,
-         stopped bottom to top. Drag to reorder.</p>
+      <p class="vcm-note">Containers and Compose stacks that need this volume. They run only while it is mounted: started
+         from top to bottom, stopped from bottom to top. Drag to reorder.</p>
       <ul id="e-deps" class="vcm-deps"></ul>
       <p class="vcm-warning" id="e-deps-time" hidden></p>
       <p class="vcm-warning" id="e-deps-alone" hidden></p>
@@ -155,8 +163,8 @@ $vcm = '/plugins/veracrypt.mount';
             <input type="button" id="e-dep-add" value="Add"></div></dd>
         <dt>&nbsp;</dt>
         <dd class="vcm-optlist"><label class="vcm-check vcm-check-note"><input type="checkbox" id="e-dep-members">
-            <span>Show the containers inside stacks too
-              <span class="vcm-note">Added alone, only that container starts and stops, not the rest of its
+            <span>Also list single containers of stacks
+              <span class="vcm-note">If you add one, only that container is started and stopped, not its whole
                 stack.</span></span></label></dd>
       </dl>
     </details>
@@ -166,20 +174,21 @@ $vcm = '/plugins/veracrypt.mount';
       <dl class="vcm-form">
         <dt>Display name</dt>
         <dd><input type="text" id="e-display" maxlength="100" autocomplete="off" placeholder="same as the name"></dd>
-        <dt>Mount at</dt>
-        <dd><select id="e-mount-mode"><option value="own">Own mount point</option><option value="share">A folder inside a share</option></select>
+        <dt class="vcm-first-line">Mount at</dt>
+        <dd class="vcm-first-line"><select id="e-mount-mode"><option value="own">Its own folder</option><option value="share">A folder inside a share</option></select>
             <span class="vcm-note" id="e-own-point"></span></dd>
         <dt class="vcm-mount-share">Folder</dt>
         <dd class="vcm-mount-share"><input type="text" id="e-mount-at" spellcheck="false" autocomplete="off"
                placeholder="/mnt/user/share/folder" data-pickroot="/mnt/user/" data-pickfolders="true"
                data-pickfilter="HIDE_FILES_FILTER"></dd>
       </dl>
-      <p class="vcm-warning vcm-mount-share">Everything that walks this share (backups, indexers, activity
-         loggers) then also walks into the decrypted data. The mount is not visible through per-disk paths.</p>
+      <p class="vcm-warning vcm-mount-share">Backups, indexers and activity loggers that go through this share
+         then also read the decrypted files. The files appear only under /mnt/user, not under a single disk such as
+         /mnt/disk1.</p>
     </details>
 
     <p id="vcm-edit-error" class="vcm-error" hidden></p>
-    <p class="vcm-note">For a mounted volume, a changed share and idle lock apply at once, changed dependents from its next dismount, and everything else at its next mount.</p>
+    <p id="e-mounted-note" class="vcm-note" hidden>This volume is mounted. Changes to the share and the idle lock apply at once, changes to the dependents from the next dismount, all others from the next mount.</p>
     <div class="vcm-buttons">
       <input type="button" id="e-add" class="lock" value="Add Volume">
       <input type="button" id="e-apply" class="lock" value="Apply" disabled>

@@ -62,6 +62,9 @@ Mounting a volume that needs a PIM and a keyfile.
   without reads or writes, as VeraCrypt's own auto-dismount. A file open over its share
   or a program or other container using it keeps it mounted; its own dependents do
   not. The pages show the time left.
+- **Free space given back (TRIM)** per volume: the volume file shrinks on the disk when you
+  delete files inside the volume. Off by default; read
+  [the section below](#giving-free-space-back-trim) before you switch it on.
 - **Read-only switch** per volume, which also limits its share to read-only.
 - **Dashboard tile** and an optional **section on the Main page**, each with a lock
   that mounts and dismounts; the Main page section also opens a mounted volume in
@@ -93,8 +96,8 @@ Mounting a volume that needs a PIM and a keyfile.
 - A Compose stack started by another tool than Compose Manager Plus is started and
   stopped through its existing containers only: after `docker compose down`, start it
   once in that tool before mounting.
-- A hidden volume has no write protection on Linux: mounting its outer volume
-  read-write can overwrite it. Mount the outer volume read-only.
+- **Hidden volumes:** on Linux nothing protects a hidden volume while its outer volume is
+  written to, so mount the outer one read-only. See [Hidden volumes](#hidden-volumes).
 - FAT32, exFAT and NTFS have no Unix file permissions, so some containers (databases
   especially) will not run from them; use ext4, XFS or Btrfs for those. exFAT has no journal and is the more fragile
   choice after a power cut.
@@ -106,6 +109,95 @@ Mounting a volume that needs a PIM and a keyfile.
 - By default a volume is mounted at `/mnt/addons/<name>`, outside your shares.
   Mounting it into a folder of a share is possible, but then everything that walks
   that share (backups, indexers, activity loggers) also walks into the decrypted data.
+
+## Hidden volumes
+
+A hidden volume lies in what looks like the free space of another volume, the outer one.
+Nobody can tell from the file that it is there, and neither can this plugin. So:
+
+- **Mount the outer volume read-only.** VeraCrypt on the desktop can protect the hidden
+  volume while you write to the outer one; Linux cannot. The plugin warns you if one of
+  your saved volumes opens the hidden volume in the same file.
+- **Never switch on TRIM** for a file that holds one: it would be destroyed (see below).
+- **To leave no trace, use Mount a file once.** A saved volume records in the plugin's
+  settings, on the flash drive, that its file holds a hidden volume. A file mounted once is
+  neither saved nor logged.
+- **Beware of snapshots and old copies.** Whoever can compare the volume file at two points in
+  time (ZFS or Btrfs snapshots, or backups with older versions) sees which parts have changed.
+  Changes in what should be free space point to a hidden volume.
+
+## Giving free space back (TRIM)
+
+Normally a volume file never shrinks: delete 50 GB inside a volume, and its file takes up as
+much of the disk as before. With TRIM switched on, the file gives that space back. It still
+shows its full size, but takes up only what is really in it.
+
+It works for both kinds of volume file that VeraCrypt creates. A **dynamic** file starts small
+and grows; a normal one has its full size from the start and shrinks at the first trim, by
+everything that was never used. After that there is no difference on the disk.
+
+> **File systems: ext2/3/4, XFS, Btrfs and exFAT. Not NTFS yet, and not FAT32.**
+>
+> - **NTFS** is unlikely to be safe before **Linux 7.2.13 or 7.3** (Unraid 7.4 has Linux 6.18).
+>   The present NTFS driver destroys data when it gives space back; those versions have a new
+>   one. Once Unraid ships it, NTFS will be tested here again.
+> - **Need the volume on Windows, too?** Choose **exFAT** for a new one: it works with this
+>   today.
+
+**Switch it on** per volume: Edit › Mount options › **Give free space back to the disk
+(TRIM)**. For a mounted volume it starts with the next mount. After switching it **off**,
+dismount the volume once: until then the open volume still accepts Unraid's own TRIM.
+
+> **Never switch it on for a file that also holds a hidden volume. The hidden volume would
+> be destroyed,** because it looks like free space. The plugin refuses TRIM if one of your
+> saved volumes opens the hidden volume in the same file. It recognises that file by any path
+> or link, but not a copy of it. If you never told it about a hidden volume, it cannot warn
+> you.
+
+**When it works.** By itself, only when it is worth it (1 GB, or a tenth of a smaller
+volume, but at least 64 MB), and without a schedule:
+
+- in the background, when nothing was read or written for 3 minutes;
+- when you dismount, for up to 20 seconds; the rest follows another time. Never at a forced
+  dismount or an array stop;
+- at once, when you press **Free space now** in the volume's information window (or run
+  `vcmount trim <name>`), for up to 10 minutes. The next time goes on from there; only
+  Btrfs starts again.
+
+Mounting, dismounting and an array stop go first. A file on the array waits for a running
+parity check.
+
+**What to know before:**
+
+- **Privacy:** anyone with access to the disk can then see how much of the volume is in use,
+  and where. They still cannot read it.
+- **Full disk:** the file can grow again up to its full size. If its disk is full by then,
+  **what you are writing to the volume at that moment can be lost**, even if the program said it
+  was saved. Older files normally survive, but the volume may become read-only. Then make room on
+  that disk, dismount and mount again, and check the last files. The file cannot continue on
+  another disk of the array. This applies to every dynamic VeraCrypt file, with or without TRIM.
+  While a saved volume is mounted and its disk is nearly full (less than 5 % or 5 GB free), the
+  page warns and Unraid sends a notification.
+- **Copying or moving** the volume file can fill its holes again, so that it takes up its full
+  size, for example when it is copied over the network. The next trims free the space again.
+- **Snapshots** (ZFS or Btrfs) keep the old content of the file. The space is free only after
+  the snapshots that hold it are deleted.
+- **Unraid's own TRIM schedule** (Settings › Scheduler) also covers XFS and Btrfs volumes that
+  are mounted at that moment and have this switched on, even during a parity check. That is
+  harmless. It does not reach locked volumes or other file systems, never touches a volume
+  without this setting, and you do not need it for this.
+
+**Known limits:**
+
+- While a large Btrfs volume is trimmed or **Free space now** runs, "Lock when idle" waits
+  for other volumes too, for at most 10 minutes.
+- Very short use of a volume in the middle of a trim may go unnoticed by "Lock when idle",
+  which may then lock it too early. A volume with a file open is never locked.
+- The 20 seconds when dismounting are no hard limit if the disk hangs or much is still
+  waiting to be written.
+- FAT32 is left out because Linux's driver can damage a file that is written during a trim.
+  It would be possible while dismounting. If you need it, please
+  [open an issue](https://github.com/bentrop/unraid-veracrypt-mount/issues).
 
 ## Install
 
@@ -119,10 +211,11 @@ Then open **Settings › User Utilities › VeraCrypt Mount** and add a volume: 
 its file are enough to start.
 
 **What runs in the background:** the plugin adds one job that runs every minute as
-root (`vcmount check`). It locks volumes that were idle for their set time and stops
-dependents that run while their volume is locked; with nothing to do it only reads a
-few files. At array start, array stop and shutdown, three small hook scripts start and
-stop the dependents and dismount the volumes.
+root (`vcmount check`). It locks volumes that were idle for their set time, stops
+dependents that run while their volume is locked, and gives free space back for volumes
+that have this switched on; with nothing to do it only reads a few files. At array start,
+array stop and shutdown, three small hook scripts start and stop the dependents and
+dismount the volumes.
 
 **Updates** keep mounted volumes mounted. **Uninstall** through the Plugins page: it is
 refused while any volume is unlocked or mounted (dismount them first; nothing is
@@ -156,8 +249,8 @@ again.
   three minutes with a large PIM).
 - **Keyfiles** must lie under `/mnt/` (a share, disk or removable drive). A keyfile kept
   on the same server does not protect against someone who takes the whole server.
-- **Hidden volumes:** a saved volume records that its file holds a hidden volume. Use
-  **Mount a file once** if nobody should be able to tell.
+- **Hidden volumes** need some care so that nobody can tell they exist: see
+  [Hidden volumes](#hidden-volumes).
 
 Questions and problems: the [support thread on the Unraid forum](https://forums.unraid.net/topic/201479-plugin-veracrypt-mount-unlock-and-mount-veracrypt-and-truecrypt-volumes-on-unraid/). Found a security
 problem? Please report it privately, as described in [`SECURITY.md`](SECURITY.md).
@@ -189,10 +282,13 @@ you find a problem, please report it privately ([`SECURITY.md`](SECURITY.md)).
 - **Helper scripts** in `scripts/` copy files to a test server and run tests there.
   They read the server's address from `.secrets/server` and a test user from
   `.secrets/test-user` (one line each; `.secrets/` is never committed). Test only
-  with throwaway volumes. Among them: `deployweb.sh` (copy the pages and the engine;
-  `install-demo` switches to the demo volumes of `tests/volumes.demo.json` for
+  with throwaway volumes. `localtest.sh` needs no server: it runs engine tests in the
+  WSL Ubuntu of a Windows PC. The checks of the Volumes tab in
+  [`tests/page/`](tests/page/README.md) need none either. Among the others: `deployweb.sh` (copy the pages
+  and the engine; `install-demo` switches to the demo volumes of `tests/volumes.demo.json` for
   screenshots), `enginetest.sh` and `actiontest.sh` (one test case each),
-  `tctest.sh` (cryptsetup's TrueCrypt sample volumes) and `forcealltest.sh` (array
+  `tctest.sh` (cryptsetup's TrueCrypt sample volumes), `trimtest.sh engine` (TRIM with
+  every file system, on temporary copies) and `forcealltest.sh` (array
   stop with several volumes in use; `VCMOUNT_TRACE=1` shows the engine's timing).
 
 ## Licence

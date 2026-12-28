@@ -47,13 +47,14 @@ and is hard to change later).
 | `vcmount stop-dependents --all` | Stops the dependents of every mounted volume; the volumes stay mounted. Used by the `stopping_docker` hook. |
 | `--within <seconds>` (with `stop-dependents --all` and `dismount --all`) | The hooks pass the time they have. The engine shortens grace periods and the wait before ending programs to fit, and leaves what no longer fits (a dependent running, a volume mounted) to Unraid, with a log line. A stop signal (SIGTERM, SIGINT, SIGHUP) only asks: the volume being worked on is finished first. The hooks run the engine under `timeout -k 15`, and on "busy" send `cancel-unlock --array-stop` on every retry before trying again (section 9a). The lock file is opened with close-on-exec, so a helper left running cannot keep it (audit S2). |
 | `vcmount start-dependents --all` | Starts the dependents of every mounted volume in list order. Used by the `docker_started` hook after Docker was switched off and on (LIFE-4). |
-| `vcmount cancel-unlock [--unlock-id <id> \| --array-stop]` | Writes the marker `/run/vcmount/cancel` (with `--array-stop` also `/run/vcmount/stop`, see section 9a) and nothing else; takes no lock. The marker holds the ID of the one unlock it is for: the page sends the ID it gave its own mount (16 to 64 hex characters, `--unlock-id`); without one (SSH, the array-stop hooks) the engine takes the ID of the running unlock from `/run/vcmount/unlocking`, and does nothing if none runs. A mount waiting for `cryptsetup` looks every half second and ends its own child only for its own ID (UI-8, review C3); a cancel written just before its mount took the lock is honoured, any other is removed. SIGINT, SIGTERM and SIGHUP end `cryptsetup` the same way. During the rest of a mount they are only noted (review C5): before the file system is mounted the volume is locked again and the mount ends as cancelled; after that, mount, share and dependents are finished (without the waits between dependents) and the engine then ends. `vcmount busy --json` adds `unlocking_for` (seconds since a running check started, or null) and `unlock_id`. |
+| `vcmount cancel-unlock [--unlock-id <id> \| --array-stop]` | Writes the marker `/run/vcmount/cancel` (with `--array-stop` also `/run/vcmount/stop`, see section 9a) and nothing else; takes no lock. The marker holds the ID of the one unlock it is for: the page sends the ID it gave its own mount (16 to 64 hex characters, `--unlock-id`); without one (SSH, the array-stop hooks) the engine takes the ID of the running unlock from `/run/vcmount/unlocking`, and does nothing if none runs. A mount waiting for `cryptsetup` looks every half second and ends its own child only for its own ID (UI-8, review C3); a cancel written just before its mount took the lock is honoured, any other is removed. SIGINT, SIGTERM and SIGHUP end `cryptsetup` the same way. During the rest of a mount they are only noted (review C5): before the file system is mounted the volume is locked again and the mount ends as cancelled; after that, mount, share and dependents are finished (without the waits between dependents) and the engine then ends. `vcmount busy --json` adds `unlocking_for` (seconds since a running unlock was noted, first while it looks at volume files, then again when the password check begins; or null) and `unlock_id`. |
 | `vcmount repair-shares` | Makes the SMB shares match the mounted volumes: adds missing ones, removes left-over ones (section 9b). |
 | `vcmount options` | Lists the Unraid users and the Docker containers, for the web forms. Changes nothing. |
 | `vcmount config` | Shows the saved settings as stored, with their revision (a SHA-256 fingerprint of the file, or `none`). Changes nothing. |
-| `vcmount save-config [--revision <r>]` | Reads new settings as JSON on standard input, checks them with the same rules used when reading the file, and replaces the file in one step (Decision U1 in `docs/DESIGN-ui.md`). With `--revision` it refuses (code 3) when the file changed since it was read, so a change made in another browser tab is not overwritten unseen. It always refuses to rename or remove a volume that is mounted (decision D3, 2026-11-16). |
-| `vcmount busy` | Says whether another `vcmount` action is running. The web page uses it after a lost answer. |
-| `vcmount check` | Run once a minute by cron: stops dependents of locked volumes (DOC-6), then the idle lock (LIFE-8); section 10a. `idle-check` is its earlier name. |
+| `vcmount save-config [--revision <r>]` | Reads new settings as JSON on standard input, checks them with the same rules used when reading the file, and replaces the file in one step (Decision U1 in `docs/DESIGN-ui.md`). With `--revision` it refuses (code 3) when the file changed since it was read, so a change made in another browser tab is not overwritten unseen. It always refuses to rename or remove a volume that is mounted (decision D3, 2026-11-16), and to make a volume hidden while its file is open with TRIM (section 10b). |
+| `vcmount busy` | Says whether another `vcmount` action is running. The web page uses it after a lost answer. A trim on its own does not count, as every other action goes first; one inside a dismount does. |
+| `vcmount check` | Run once a minute by cron: stops dependents of locked volumes (DOC-6), then the idle lock (LIFE-8), section 10a, then TRIM in quiet moments (VOL-9), section 10b. `idle-check` is its earlier name. |
+| `vcmount trim <name> [--start]` | Gives the free space of a mounted volume back to the disk (VOL-9), if switched on for it; section 10b. With `--start` it checks everything, does the work in the background and returns at once. |
 
 `vcmount mount ... --over-http` is what the web page sends when the password came over
 plain HTTP. It is refused (code 3) while the setting `require_https` is on (UI-5).
@@ -116,7 +117,8 @@ their settings so they survive a reboot.
 - Format JSON (a common plain-text format), because a volume has an *ordered list* of
   dependents, which Unraid's simpler settings format cannot express well.
 - Per volume: name, display name, path of the volume file, mount location, read-only,
-  hidden, key source (ask / keyfile paths), and later share settings and dependents.
+  hidden, TRIM (`trim`), key source (ask / keyfile paths), and later share settings and
+  dependents.
 - **No secrets, ever** (KEY-5, SEC-4).
 - The file is written **only when the user saves settings** in the web page. Mounting and
   dismounting never write to the flash drive.
@@ -129,6 +131,11 @@ The engine keeps no "what is mounted" file (LIFE-7). It asks the system each tim
 
 - An unlocked volume shows up as a device named `/dev/mapper/vcm-<name>`. The prefix
   `vcm-` marks it as ours; the engine never touches a device without it.
+- A volume with a cipher chain (AES-Twofish-Serpent) has helper devices below it,
+  `vcm-<name>_1` and `vcm-<name>_2`. A device of ours that another one of ours stands
+  on is such a helper and is not listed (2026-12-27).
+- While a volume is unlocked, the file shown is the one really open, even if another
+  path was saved meanwhile (2026-12-27).
 - The system's mount table (`/proc/mounts`) shows whether and where that device is mounted.
 
 A volume is therefore in one of three states: **locked**, **unlocked** (device exists,
@@ -147,7 +154,8 @@ or a plugin update, and it also shows unsaved volumes without storing anything.
      according to Samba's own list of open files. This guards against mounting on Bob
      and on Windows at the same time.
 4. Unlock: `cryptsetup tcryptOpen --veracrypt <file> vcm-<name>`, plus `--readonly`,
-   `--tcrypt-hidden` and `--key-file` as configured. Wrong password: stop with code 2.
+   `--tcrypt-hidden` and `--key-file` as configured, and `--allow-discards` for a volume
+   with TRIM on (never when hidden or read-only). Wrong password: stop with code 2.
 5. Ask the system which filesystem is inside. If it is neither NTFS nor exFAT: lock
    again, stop with code 4.
 6. Create the mount point and mount it with the options in section 8. If that fails
@@ -165,6 +173,7 @@ volume locked.
 - Always: `nosuid,nodev` (programs inside the volume get no special rights) and
   `uid=99,gid=100` (files appear owned by `nobody:users`, the Unraid convention). **(FS-4)**
 - Read-only volumes: additionally `ro`, and `cryptsetup` opens them read-only too.
+- Never `discard`, also not with TRIM on (section 10b).
 - **Decision D6 (FS-3).** `windows_names` on by default for NTFS: refuses file names that
   Windows cannot handle. **To test** that Unraid's `ntfs3` accepts the option.
 
@@ -185,7 +194,8 @@ My proposal: accept this for version 1 and do not try to rewrite ownership.
    document, a video), stop with code 5 before changing anything. Removing the share
    would otherwise drop that file without asking (added 2026-11-27).
 3. Remove the share (section 9b), so network clients that only look into folders let
-   go, then stop the dependents (section 9a).
+   go, then stop the dependents (section 9a). Then, without `--force`, free the space of
+   a volume with TRIM on if that is worth it, for up to 20 seconds (section 10b).
 4. Dismount, plainly. Never "lazy", and not forced unless asked (LIFE-5). The short
    retries that wait for Samba's workers run only when a share was closed while Samba
    runs (not at array stop, when Samba has stopped).
@@ -249,7 +259,9 @@ three were locked after 18 seconds, where the one-by-one way left the third moun
 
 **Notifications (LIFE-9).** Faults go to Unraid's notifications as well as the system
 log, with the same text: a dependent that could not be started or stopped or was
-killed, an aborted dismount, a forced dismount. Never for a volume that is not saved.
+killed, an aborted dismount, a forced dismount. Also when the disk of a mounted volume whose
+file can still grow is nearly full (`note_low_disks()`, from the minute check, for every saved
+volume; at most once a day per volume while it is mounted). Never for a volume that is not saved.
 Not built yet: notifications for failed mounts; they come with automount.
 
 The engine refuses to force when the command itself was started from inside the volume.
@@ -313,6 +325,7 @@ as the same file. If Samba is running but cannot be asked, the mount is refused 
 
 - **Lock.** Only one `vcmount` action that changes something runs at a time. A second
   one stops at once with code 6 rather than queueing up. `list` and `status` need no lock.
+  Only a trim is asked to stop, and the lock waited for (section 10b).
 - **Time limits.** Each program the engine starts has a time limit, so the engine cannot
   hang forever. This matters for the event hooks, because Unraid waits for them (test 8).
 - **Log.** To Unraid's system log, under the name `veracrypt.mount`. Events only:
@@ -339,7 +352,7 @@ never locked for being idle. Unraid's cron runs `vcmount check` once a minute (t
 plugin installs `/boot/config/plugins/veracrypt.mount/veracrypt.mount.cron` and runs
 `update_cron`; removal takes it away again). Each run:
 
-1. Stops at once if no volume has an idle lock time, if the array is not started
+1. Stops at once if no volume has an idle lock time or TRIM on, if the array is not started
    (`mdState` in `var.ini`), or if another action holds the lock (it never waits).
 2. Reads, per mounted watched volume, the kernel's counts of completed reads and writes
    (`/sys/block/dm-N/stat`, fields 1 and 5). If they changed since the last run, or the
@@ -352,12 +365,17 @@ plugin installs `/boot/config/plugins/veracrypt.mount/veracrypt.mount.cron` and 
    folder, so a connected drive alone does not hold it), and containers using it that
    are not its dependents. If there are any, the volume stays mounted, with one
    notification until it is used again.
+   A volume with TRIM on is first trimmed, if that is worth it, and locked by a later run
+   (section 10b).
 4. Otherwise dismounts it as `vcmount dismount` does (share, dependents in reverse,
    unmount, lock), never forced, and sends a normal notification. If that fails, the
    dismount's own message is logged and the next try waits a full idle time.
 
 Runtime files live in `/run/vcmount/` (mode 0700, checked to be a real folder owned by root, not a link, before every use; audit S12):
-`lock`, `cancel`, `unlocking`, `idle`, `idle-error`, `stray`, `stop`.
+`lock`, `cancel`, `unlocking`, `idle`, `idle-error`, `stray`, `stop`, and for TRIM
+`trimmed`, `trimming`, `yield` (section 10b). `linked` (JSON, saved volumes only) says for a volume
+whose saved path is not the one the kernel names where that path led when it was mounted, so that
+`shown_file()` need not follow it again: the list must not wait for a disk that does not answer.
 
 The state (device, counts, since when, notified) is kept in `/run/vcmount/idle`,
 in RAM, written and read like the other marker files (never through a link). `list
@@ -371,6 +389,96 @@ ones are not while `/run/vcmount/idle-error` exists, and the first run that work
 again says so and removes it. "Busy" is not a failure. A syntax error in the engine
 itself cannot be reported this way; the release workflow refuses those (`php -l`),
 as `scripts/deployweb.sh` does for the fast loop.
+
+## 10b. Giving free space back to the disk: TRIM (VOL-9), added 2026-12-27
+
+What it does and why is in `docs/DESIGN-trim.md`; this is where to find it. The code is in
+`scripts/trim.php`: constants and functions only, loaded by `vcmount` and useless without
+it. Both files must always be installed together.
+
+**The three callers.** All hold the engine's lock and end in `trim_volume()`:
+
+| Caller | When | Time |
+| --- | --- | --- |
+| `trim_when_quiet()`, from the minute check | No reads or writes for 180 seconds and worth it. Volumes whose idle lock is due come first, Btrfs last and on its own | 45 seconds for all volumes, a Btrfs volume 600 |
+| `trim_at_dismount()`, from `do_dismount()` | After the dependents have stopped, if worth it and nothing holds the volume (`holders()`). | 20 seconds, for `dismount --all` together; also for the idle lock's own dismount. Never with `--force`, `--array-stop` or `--within` |
+| `command_trim()`, `vcmount trim` | At least 1 MB can be freed | 600 seconds; the next one goes on from there |
+
+A trim that fails never fails the dismount or the minute check. After one, the minute check
+leaves the volume alone for 25 hours (`TRIM_LATER`, longer than `IDLE_MAX`). The first volume
+of a check, one due for locking if there is any, always gets at least half of the 45 seconds,
+so a slow check takes up to about 75. `trim_volume()` itself refuses a file system that is not in
+`TRIM_FILESYSTEMS`. For such a volume (FAT32, NTFS) `do_mount()` also makes the unlocked device
+refuse all trims, whoever sends them, before it is mounted (`trim_shut_off()`).
+
+**Hidden volumes.** TRIM and `hidden` for the same file exclude each other, in one saved volume
+and across two. `save-config` refuses, naming both. In a file changed by hand `check_config()`
+takes TRIM as off for that file, and the next save from the page writes it so. It compares only
+the paths (`same_file()`), as every action reads the settings, the array stop included.
+
+Everything the paths do not show is found by looking at the files (`same_volume_file()`: device,
+inode and size, the path without links, the place in the share, and the same path on two disks of
+which one is gone). `look_at_files()` does it for all files of an action at once, each in a
+program of its own that is left behind if it does not answer. `file_looker()` holds the one time
+limit for all looks of an action: 20 seconds (`LOOK_TIMEOUT`), 5 in the minute check and for
+`trim --start` (`LOOK_QUIET`); a stop, and at a mount Cancel, ends the wait. No answer is `unknown`: no TRIM,
+but with words of its own and the reason `no_answer`, and in the minute check another try at the
+next check (`TRIM_BUSY`). It is asked, always under the lock:
+when TRIM or `hidden` is newly saved (`refuse_trim_on_hidden()`, also against volumes that are
+open), before `--allow-discards` is given and at the start of every trim (`hidden_twin()`, in
+`command_mount()` and `trim_pass()`). A volume refused at the mount is mounted without discards,
+with a log line, `trim_note` in the answer and `trim_state` `hidden` or `no_answer`. `looks_hidden()`
+tells an open hidden volume by its size: cryptsetup makes the device as large as the header says,
+and an ordinary one is smaller than its file by exactly 512 sectors, or 1 in old TrueCrypt files.
+`file_in_use()` compares the same way, in every mount: it takes 5 seconds at most, looks at nothing
+if the paths decide, and does not count a file that does not answer. The unlock is noted in
+`unlocking` before the first look, so `cancel-unlock` and `busy` know it from then on. An unsaved mount with `--hidden` is
+refused (3) if a saved volume with the same file has TRIM. A mounted volume whose saved path now names another file is not trimmed
+(`next_mount`): the hidden volume may be in the file that is open. And `save-config` refuses (3)
+what becomes hidden by this save while its file is open on a device that accepts discards
+(`refuse_hidden_in_open_file()`): it compares the loop device's file and asks the device, not the
+setting, because Unraid's own TRIM schedule reaches the device until it is dismounted.
+
+**Files in `/run/vcmount/`** (JSON, written like the other marker files):
+
+- `trimmed`: what is remembered per volume. `dm` (the unlocked device it belongs to),
+  `next` (where the next slice starts), `left` (bytes the last complete pass could not
+  free), `at` and `freed` (when it ended and what it freed), `so_far` (what the pass under
+  way has freed), `worked` (a trim has freed something on this device), `why` (`disk`: the
+  disk gives nothing back; `hidden`: refused at the mount), `low` (the disk is nearly full; also without TRIM), `told` (when that was last notified), `later` (until when the
+  minute check leaves it alone after a trim that did not work) and `busy` (tries in a row
+  that found the volume in use). Removed when the volume is locked.
+- `trimming`: exists only while a trim runs. `name`, `pid`, `start` (when that process
+  began, so that a file left by a killed engine is recognised), `alone` (false inside a
+  dismount) and `percent`.
+- `yield`: written by an action that wants the lock: its process number and start time.
+
+**Giving way.** When `take_lock()` finds the lock taken, it looks up to 3 times, a tenth of
+a second apart, for a running trim. Without one it stops with code 6. With one it writes
+`yield` and tries the lock every tenth of a second, for at most 10 seconds and only until no
+trim has been seen for 1 second. The trim looks for `yield` and for stop requests between its
+slices and, through `run()`'s `$give_way`, while `fstrim` runs, and ends it. The minute check
+and `vcmount trim` call `take_lock(false)` and never ask. Signals are only noted during a
+trim, so that it always removes its mark.
+
+**`list --json`** adds per volume:
+
+| Field | Meaning |
+| --- | --- |
+| `trim` | Switched on in the settings |
+| `trim_state` | `on`, `working`, or why nothing is freed now: `off`, `read_only`, `filesystem`, `next_mount` (unlocked before it was switched on, or before another file was chosen), `hidden` (at the mount its file might have held a hidden volume), `no_answer` (at the mount a disk did not answer, so that could not be ruled out), `disk`, `parity` |
+| `trim_percent` | How far a running trim is, null for Btrfs |
+| `on_disk_bytes`, `can_grow_bytes` | What the file takes up on the disk, and the rest of its size; null unless mounted |
+| `freeable_bytes` | What a trim could free, less what the last pass could not; null unless mounted with TRIM on |
+| `trim_last` | `at` and `freed` of the last result since the volume was unlocked, or null |
+| `low_disk` | The disk is nearly full and the file could outgrow it; worked out by the minute check. On anything but this server's own disks (`may_not_answer()`), sizes are asked for by a program with a limit of 3 seconds, and left out if there is no answer |
+
+**`trim --json`** answers `freed_bytes`, `done` (got to the end) and `gave_way` (stopped for
+somebody else). It is refused with code 3 and `details.reason`: a `trim_state` from above, or
+`locked`. `check --json` adds `trimmed`, the names of the volumes with space freed.
+
+**Tests:** `bash scripts/localtest.sh trim` on the development PC (WSL), and
+`bash scripts/trimtest.sh engine` on the server.
 
 ## 11. Not in this note
 

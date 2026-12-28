@@ -42,6 +42,13 @@
     var dismounting = Object.create(null);   // volumes this page is dismounting now: shown busy, a second click is ignored
     var mountQueue = [];         // the volumes "Mount all" still has to ask for
     var inQueue = false;         // the dialog is part of "Mount all"
+    var queueTotal = 0;          // how many it asks for in all, for "2 of 4"
+    // Volumes whose "Free space now" the list does not show yet: name => {last: the
+    // result before it, until: when to stop waiting (0 while the request is on its way)}.
+    var freeing = Object.create(null);
+    var listFailed = false;      // an error is shown in place of the list
+    var infoName = '';           // the volume the information window is about
+    var refreshSeq = 0;          // counts list requests; an older, late answer is dropped
 
     var config = null;           // the saved settings as "vcmount config" returns them
     var options = null;          // users and containers for the forms, read again for each edit (audit B9)
@@ -50,6 +57,7 @@
     var editSeq = 0, infoSeq = 0, dialogSeq = 0;
     var editing = null;          // the volume being edited: its saved name, '' for a new one, null = list shown
     var dirty = false;           // the edit panel has changes that are not saved
+    var trimFile = null;         // the volume file "holds no hidden volume" was answered for; null: none
     var autoName = '';           // the name last filled in from the file name
 
     function esc(text) {
@@ -231,14 +239,17 @@
     function saveOrder() {
         var names = $('#vcm-rows tr.vcm-sortable').map(function () { return $(this).attr('data-name'); }).get();
         act({ action: 'config' }).then(function (c) {
-            if (!c.ok) { message('Order not saved', esc(c.error), 'error'); refresh(); return; }
+            if (!c.ok) { message('Order not saved', esc(c.error), 'error'); lastTile = null; refresh(); return; }
             var byName = {};
             c.volumes.forEach(function (x) { byName[x.name] = x; });
             var volumes = names.filter(function (n) { return byName[n]; }).map(function (n) { return byName[n]; });
             c.volumes.forEach(function (x) { if (names.indexOf(x.name) < 0) { volumes.push(x); } });
             return act({ action: 'save-config', revision: c.revision,
                          config: JSON.stringify({ settings: c.settings, volumes: volumes }) }).then(function (a) {
-                if (!a.ok) { message('Order not saved', esc(a.error || 'The settings could not be saved.'), 'error'); }
+                if (!a.ok) {
+                    message('Order not saved', esc(a.error || 'The settings could not be saved.'), 'error');
+                    lastTile = null;   // the list did not change, but the rows on screen did: draw them again
+                }
                 refresh();
             });
         });
@@ -258,6 +269,23 @@
 
     function message(title, text, type) {
         swal({ title: title, text: text, type: type || 'info', html: true });
+    }
+
+    /** Run next once the message on screen, if there is one, has been closed in any way. */
+    function whenClosed(next) {
+        if ($('.sweet-alert.showSweetAlert').length) {
+            setTimeout(function () { whenClosed(next); }, 200);
+            return;
+        }
+        // Unraid's dialog gives the focus back while it fades out; wait for that.
+        setTimeout(next, 300);
+    }
+
+    /** A volume's name as the lists show it, for titles and messages. */
+    function labelOf(name) {
+        var label = name;
+        lastVolumes.forEach(function (v) { if (v.name === name) { label = v.display_name || name; } });
+        return label;
     }
 
     function accessText(access) {
@@ -468,11 +496,16 @@
                (second ? '<div class="vcm-l2">' + second + '</div>' : '');   // no second line that only says "nothing"
     }
 
+    /** The Unraid share a volume is mounted into (MNT-2), or ''. */
+    function inUnraidShare(v) {
+        var point = v.mounted_at || v.mount_at || '';
+        return point.indexOf('/mnt/user/') === 0 ? point.split('/')[3] : '';
+    }
+
     /** The Share cell of the Volumes tab: state above, address and users below. */
     function shareCell(v) {
         var mountedNow = v.state === 'mounted';
-        var point = v.mounted_at || v.mount_at || '';
-        var inside = point.indexOf('/mnt/user/') === 0 ? point.split('/')[3] : '';
+        var inside = inUnraidShare(v);
         if (v.share) {
             var path = '\\\\' + smbName() + '\\' + v.name;
             var users = Object.keys(v.share.users).map(function (u) {
@@ -496,12 +529,152 @@
         return twoLines('<span class="vcm-dim">-</span>', '');
     }
 
+    // ---- Giving free space back (TRIM, docs/DESIGN-trim.md, section 6) ---
+
+    var TRIM_NOTICEABLE = 1e6;   // bytes; less is not worth a button (scripts/trim.php)
+    // The engine's copy in the background tries for about 5 seconds to get to work (command_trim()).
+    var TRIM_BEGINS = 6000;
+
+    // Why nothing is given back now, for the states that need a word.
+    var TRIM_TEXT = {
+        next_mount: 'Starts with the next mount.',
+        hidden: 'Off: the file may hold a hidden volume.',
+        no_answer: 'Off until the next mount: a disk did not answer in time.',
+        disk: 'The disk\'s file system cannot give space back.',
+        filesystem: 'Not possible with this volume\'s file system.',
+        parity: 'Waits for the parity check to finish.',
+        read_only: 'Not possible while the volume is read-only.'
+    };
+
+    /** The state the engine reports, or "working" from the click on "Free space now" on. */
+    function trimState(v) {
+        return freeing[v.name] ? 'working' : (v.trim_state || 'off');
+    }
+
+    /** The warning for a disk that is nearly full, or ''. */
+    function lowDiskText(v) {
+        return v.low_disk ? 'The disk is nearly full, and this volume can still grow by ' + size(v.can_grow_bytes) +
+                            '. If the disk fills up, what you write to this volume can be lost. Make room on the disk.' : '';
+    }
+
+    /** "today at 14:02", or with the date. */
+    function whenText(seconds) {
+        var at = new Date(seconds * 1000);
+        var day = at.toDateString() === new Date().toDateString() ? 'today' : 'on ' + at.toLocaleDateString();
+        return day + ' at ' + at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    }
+
+    /** The information window's lines about TRIM; none while it is switched off. */
+    function trimRows(v) {
+        var state = trimState(v);
+        if (state === 'off') { return ''; }
+        var enough = v.freeable_bytes >= TRIM_NOTICEABLE;
+        var never = ['hidden', 'disk', 'filesystem', 'read_only'].indexOf(state) >= 0;
+        var onDisk = v.on_disk_bytes === null ? null
+            : size(v.on_disk_bytes) + ' of ' + size(v.on_disk_bytes + v.can_grow_bytes) +
+              (enough && !never ? ', about ' + size(v.freeable_bytes) + ' can be freed' : '');
+        var text = TRIM_TEXT[state];
+        if (state === 'working') {
+            text = 'Freeing space…' + (v.trim_percent === null ? '' : ' ' + v.trim_percent + ' %');
+        } else if (state === 'on') {
+            var last = v.trim_last && v.trim_last.freed >= TRIM_NOTICEABLE
+                ? 'Freed ' + size(v.trim_last.freed) + ' ' + whenText(v.trim_last.at) : '';
+            var button = v.state === 'mounted' && enough
+                ? '<a href="#" role="button" class="vcm-trim-now" data-name="' + esc(v.name) + '">Free space now</a>' : '';
+            // In one span: Unraid sets the parts of such a line one below the other.
+            text = '<span>' + ([esc(last), button].filter(Boolean).join(' · ') || 'on') + '</span>';
+        }
+        return infoRow('On disk', onDisk) + infoRow('TRIM', text);
+    }
+
+    /** Bring those lines up to date in an open information window; the rest of it stays. */
+    function updateInfoTrim() {
+        var box = $('#vcm-info');
+        if (!box.length || box.prop('hidden')) { return; }
+        // Not in the list any more (removed, or a file mounted once was locked): no lines.
+        var v = lastVolumes.filter(function (x) { return x.name === infoName; })[0] || {};
+        var rows = trimRows(v), place = $('#vcm-info-trim');
+        if (place.data('rows') !== rows) {   // or a link would lose the focus every few seconds
+            var focused = place[0].contains(document.activeElement);
+            place.html(rows).data('rows', rows);
+            if (focused) { (place.find('.vcm-trim-now')[0] || $('#vcm-info-close')[0]).focus(); }
+        }
+        $('#vcm-info-low').text(lowDiskText(v)).prop('hidden', !v.low_disk);
+    }
+
+    /** Draw again what shows a volume as being freed, or no longer. */
+    function drawFreeing() {
+        lastTile = null;
+        if (!listFailed) { render(lastVolumes); }   // or the old list would cover the error
+        updateInfoTrim();
+    }
+
+    /**
+     * Stop waiting for volumes the list now has news of: at work, done, or not
+     * possible any more. volumes: the new list, or null for the time limit only.
+     */
+    function settleFreeing(volumes) {
+        var ended = false;
+        Object.keys(freeing).forEach(function (name) {
+            var f = freeing[name];
+            if (!f.until) { return; }
+            var v = (volumes || []).filter(function (x) { return x.name === name; })[0];
+            if (Date.now() >= f.until || (volumes && (!v || v.state !== 'mounted' || v.trim_state !== 'on'
+                    || JSON.stringify(v.trim_last) !== f.last))) {
+                delete freeing[name];
+                ended = true;
+            }
+        });
+        if (ended) { lastTile = null; }
+        return ended;
+    }
+
+    /** "Free space now": the engine does it in the background, and the list says how far it is. */
+    function freeSpace(name) {
+        if (freeing[name]) { return; }
+        var v = lastVolumes.filter(function (x) { return x.name === name; })[0] || {};
+        freeing[name] = { last: JSON.stringify(v.trim_last), until: 0 };
+        drawFreeing();
+        act({ action: 'trim', name: name }).then(function (a) {
+            if (!a.ok || a.done) {   // refused, or nothing to free
+                delete freeing[name];
+                drawFreeing();
+                if (a.lost) {
+                    message('No answer from the server', 'The list shows whether the space is being freed.', 'warning');
+                    refresh();
+                    return;
+                }
+                message(a.ok ? 'Nothing to free' : 'Could not free the space', esc(a.ok ? a.message : a.error), a.ok ? 'info' : 'error');
+                refresh();
+                return;
+            }
+            // Until the list has news of it (settleFreeing()). A small volume is
+            // done before the list is asked for, and it then has the result.
+            freeing[name].until = Date.now() + TRIM_BEGINS;
+            (function look() {
+                setTimeout(function () {
+                    refresh().always(function () {
+                        if (settleFreeing(null)) { drawFreeing(); }   // the list did not come
+                        if (freeing[name]) { look(); }
+                    });
+                }, 1500);
+            }());
+        });
+    }
+
     /** The Usage cell of the Volumes tab: one bar above, free space and filesystem below. */
     function usageCell(v) {
         if (hasUsage(v)) {
             var used = usedPercent(v);
-            return twoLines('<span class="vcm-bar"><span class="' + barClass(used, false) + '" style="width:' + used + '%"></span></span>' + used + '%',
-                            size(v.free_bytes) + ' free of ' + size(v.size_bytes) + (v.filesystem ? ' · ' + esc(v.filesystem) : ''));
+            var facts = [size(v.free_bytes) + ' free of ' + size(v.size_bytes)];
+            if (v.filesystem) { facts.push(esc(v.filesystem)); }
+            var trim = trimState(v);
+            var onDisk = trim === 'off' ? '' : (trim === 'working' ? 'freeing space…'
+                : (v.on_disk_bytes === null ? '' : size(v.on_disk_bytes) + ' on disk'));
+            return twoLines('<span class="vcm-bar"><span class="' + barClass(used, false) + '" style="width:' + used + '%"></span></span>' + used + '%' +
+                                (v.low_disk ? ' <i class="fa fa-warning orange-text" title="' + esc(lowDiskText(v)) + '"></i>' : ''),
+                            onDisk ? '<span class="vcm-facts"><span>' + facts.concat(onDisk).join(' ·</span> <span>') + '</span></span>'
+                                   : facts.join(' · '));
         }
         return twoLines('<span class="vcm-dim">-</span>', v.state === 'unlocked' ? 'unlocked, not mounted' : '');
     }
@@ -512,14 +685,14 @@
      */
     function idleText(v, short) {
         if (v.state !== 'mounted' || !v.idle_lock || v.locks_in === null || v.locks_in === undefined) { return ''; }
-        if (v.idle_blocked) { return short ? 'held open' : 'idle, held open'; }
+        if (v.idle_blocked) { return short ? 'held open' : 'idle, but still open'; }
         if (v.locks_in <= 1) { return short ? '1m left' : 'locks soon'; }
         return short ? v.locks_in + 'm left' : 'locks in ' + v.locks_in + ' min';
     }
 
     function idleTitle(v) {
         return 'Locked after ' + v.idle_lock + ' minutes without reads or writes' +
-               (v.idle_blocked ? '; something still holds it open' : '');
+               (v.idle_blocked ? '. Something still has it open, so it stays mounted' : '');
     }
 
     function idleHint(v) {
@@ -562,6 +735,7 @@
                     (v.read_only && mountedNow ? ' <span class="vcm-ro" title="Mounted read-only">ro</span>' : '') +
                     idleHint(v);
         var where = esc(v.file || '?') + ' &rarr; ' + esc(v.mounted_at || v.mount_at || '-');
+        where = '<span title="' + where + '">' + where + '</span>';   // in full when it is cut short
         var deps = v.dependents || [];
         var buttons = '';
         if (dismounting[v.name]) {
@@ -580,14 +754,24 @@
                 + (v.saved ? '<i class="fa fa-arrows-v mover orange-text vcm-mover"></i>' : '')
                 + rowStart(v, '') + infoIcon(v.name) + '</span>' +
                 '<div class="vcm-vol-text">' + twoLines(label, where, title) + '</div></div></td>' +
-            '<td>' + shareCell(v) + '</td>' +
+            // On a phone a cell that only says "-" is left out.
+            '<td' + (v.share || inUnraidShare(v) ? '' : ' class="vcm-nothing"') + '>' + shareCell(v) + '</td>' +
             '<td>' + (deps.length
                 ? twoLines(deps.length + (deps.length === 1 ? ' dependent' : ' dependents'), esc(deps.join(', ')),
                            'Started in this order, stopped in reverse: ' + deps.join(', '))
                 : twoLines('<span class="vcm-dim">-</span>', '')) + '</td>' +
-            '<td>' + usageCell(v) + '</td>' +
+            '<td' + (v.state === 'locked' ? ' class="vcm-nothing"' : '') + '>' + usageCell(v) + '</td>' +
             '<td class="vcm-actions">' + buttons + '</td>' +
             '</tr>';
+    }
+
+    /**
+     * A row that only holds a message. It spans exactly the columns the table
+     * has: Firefox makes room for any beyond that, and the first column then
+     * changed its width whenever the mouse moved over the table.
+     */
+    function messageRow(html, manage) {
+        return '<tr><td colspan="' + (manage ? 5 : 10) + '" class="vcm-empty">' + html + '</td></tr>';
     }
 
     /** The Main page section and the Volumes tab, drawn again only when something changed. */
@@ -597,9 +781,9 @@
         lastTile = now;
         var rows = $('#vcm-rows').empty();
         if (!volumes.length) {
-            rows.append('<tr><td colspan="10" class="vcm-empty">' + (manage
+            rows.append(messageRow(manage
                 ? 'No volumes are saved and none is mounted. Use "Add volume".'
-                : 'No volumes are saved. <a href="/Settings/VeraCryptMount">Add one</a>.') + '</td></tr>');
+                : 'No volumes are saved. <a href="/Settings/VeraCryptMount">Add one</a>.', manage));
             return;
         }
         volumes.forEach(function (v) { rows.append(manage ? volumeRow(v) : deviceRow(v)); });
@@ -614,20 +798,25 @@
 
     function refresh() {
         if (document.hidden) { return $.Deferred().resolve(); }
+        var seq = ++refreshSeq;
         return act({ action: 'list' }).then(function (a) {
+            if (seq !== refreshSeq) { return; }
             if (a.ok) {
                 if (a.settings) { httpsRequired = !!a.settings.require_https; }
                 if (a.server) { server = a.server; }
+                listFailed = false;
+                settleFreeing(a.volumes || []);
                 render(a.volumes || []);
+                updateInfoTrim();
             } else {
+                listFailed = true;
                 if ($('#vcm-rows').is('[data-compact]')) {
                     lastTile = null;
                     $('#vcm-rows').removeClass('vcm-none');
                     tileRows('<tr class="vcm-row"><td class="vcm-empty">' + esc(a.error) + '</td></tr>');
                 } else {
                     lastTile = null;
-                    $('#vcm-rows').html('<tr><td colspan="10' +
-                                        '" class="vcm-empty">' + esc(a.error) + '</td></tr>');
+                    $('#vcm-rows').html(messageRow(esc(a.error), !$('#vcm-rows').is('[data-main]')));
                 }
             }
         });
@@ -667,7 +856,8 @@
                 return;
             }
             var v = a.volume;
-            var html = '<dl class="vcm-info-list">' +
+            var html = '<p id="vcm-info-low" class="vcm-warning"' + (v.low_disk ? '' : ' hidden') + '>' + esc(lowDiskText(v)) + '</p>' +
+                '<dl class="vcm-info-list">' +
                 infoRow('State', esc(v.state) + (v.read_only && v.state === 'mounted' ? ', read-only' : '') +
                         (v.saved ? '' : ' (not saved)')) +
                 infoRow('Volume file', esc(v.file || '-')) +
@@ -697,13 +887,15 @@
             if (hasUsage(v)) {   // audit 2026-11-27c B5
                 html += infoRow('Usage', size(v.size_bytes - v.free_bytes) + ' used, ' + size(v.free_bytes) + ' free of ' + size(v.size_bytes));
             }
+            html += '<div id="vcm-info-trim">' + trimRows(v) + '</div>';   // kept up to date: updateInfoTrim()
             html += infoRow('Share', v.share ? $('<div>').html(shareCell(v)).text().replace(/\s+/g, ' ') : 'not shared');
             html += infoRow('Dependents', (a.dependents || []).length ? a.dependents.map(function (d) {
-                return depLabel(d) + ' <span class="vcm-dim">(' + esc(d.state) + ', stop within ' + esc(d.grace) + ' s)</span>';
-            }).join('<br>') : 'none') + '</dl>';
+                // A line each: Unraid sets the parts one below the other on a wide page only.
+                return '<div>' + depLabel(d) + ' <span class="vcm-dim">(' + esc(d.state) + ', has ' + esc(d.grace) + ' s to stop)</span></div>';
+            }).join('') : 'none') + '</dl>';
             if (v.saved && !a.log_names) {
-                html += '<h4>Recent log</h4><p class="vcm-note">Names are not shown in the logs (Settings tab, ' +
-                        '"Show volume names in logs"), so there is no history for this volume.</p>';
+                html += '<h4>Recent log</h4><p class="vcm-note">The log leaves out volume names, so it cannot show what happened to this ' +
+                        'volume. The Settings tab can change that ("Show volume names in logs").</p>';
             } else if (v.saved) {
                 html += '<h4>Recent log</h4>' + ((a.log || []).length
                     ? '<pre class="vcm-info-log">' + a.log.map(esc).join('\n') + '</pre>'
@@ -728,14 +920,17 @@
                     link.removeClass('vcm-busy');
                     if (f.ok) { showInfo(name); } else { message('Could not change the top folder', esc(f.error), 'error'); }
                 });
+            }).on('click', '.vcm-trim-now', function (e) {
+                e.preventDefault();
+                freeSpace($(this).attr('data-name'));
             }).on('click', '.vcm-fix-perms', function (e) {
                 e.preventDefault();
                 var target = $(this).attr('data-name');
                 swal({
                     title: 'Fix permissions of ' + esc(v.display_name) + '?',
-                    text: 'Everything inside the volume will belong to nobody:users, with folders writable for all and ' +
-                          'files readable and writable for all, as Unraid\'s "New Permissions" tool does. ' +
-                          'This can break containers that need their own owners, such as databases. It cannot be undone.',
+                    text: 'Every file and folder in the volume will belong to nobody:users, and everyone may read and write it, ' +
+                          'as with Unraid\'s "New Permissions" tool. This can break containers that need their own ' +
+                          'owners, such as databases. It cannot be undone.',
                     type: 'warning', html: true, showCancelButton: true, confirmButtonText: 'Fix permissions',
                     closeOnConfirm: false, showLoaderOnConfirm: true
                 }, function (yes) {
@@ -746,6 +941,7 @@
                 });
                 focusCancel();   // it cannot be undone (audit 2026-12-10 B6)
             });
+            infoName = v.name;
             $('#vcm-info-title').text(v.display_name);
             $('#vcm-info-body').html(html);
             box.prop('hidden', false);
@@ -828,7 +1024,9 @@
         var v = null;
         lastVolumes.forEach(function (x) { if (x.name === name) { v = x; } });
         // The name as the lists show it.
-        $('#vcm-mount-title').text(once ? 'Mount a file once' : 'Mount ' + ((v && v.display_name) || name));
+        $('#vcm-mount-title').text(once ? 'Mount a file once' : 'Mount ' + ((v && v.display_name) || name)
+            + (inQueue && queueTotal > 1 ? ' (' + (queueTotal - mountQueue.length) + ' of ' + queueTotal + ')' : ''));
+        showPassword(false);
         $('#vcm-user').val(once ? '' : 'veracrypt:' + name);
         $('#vcm-password').val('').attr('autocomplete', once ? 'off' : 'current-password');
         var keyfiles = (v && v.keyfiles) || [];
@@ -860,6 +1058,7 @@
         var port = server && server.https_port && server.https_port !== 443 ? ':' + server.https_port : '';
         $('#vcm-https-link').attr('href', 'https://' + window.location.hostname + port + window.location.pathname + window.location.search);
         $('#vcm-password-label').prop('hidden', blocked);
+        dialogHiddenWarning(blocked);
         $('#vcm-mount-submit').toggle(!blocked);
         $('#vcm-once-fields').prop('hidden', !once || blocked);
         $('#vcm-password').prop('disabled', blocked);
@@ -873,11 +1072,23 @@
         $(blocked ? '#vcm-cancel' : (once ? '#vcm-file' : '#vcm-password')).trigger('focus');
     }
 
+    /**
+     * The eye beside the password field, as on Unraid's own pages. The field is
+     * hidden again before anything is sent, when the dialog closes and when it
+     * opens, so the browser never keeps a shown password as ordinary text.
+     */
+    function showPassword(show) {
+        $('#vcm-password').attr('type', show ? 'text' : 'password');
+        $('#vcm-show-password').toggleClass('fa-eye', !show).toggleClass('fa-eye-slash', show)
+            .attr({ title: show ? 'Hide password' : 'Show password', 'aria-pressed': show ? 'true' : 'false' });
+    }
+
     function closeDialog(keepOpener) {
         if (!mounting) { busyWatch++; }
         if (mounting) { return; }   // not while a mount is on its way
         currentUnlockId = '';
         otherUnlockId = '';
+        showPassword(false);
         $('#vcm-password, #vcm-pim').val('');
         // "Mount a file once" leaves no trace in the page either (audit S10).
         $('#vcm-file, #vcm-name').val('');
@@ -918,6 +1129,7 @@
             message('Nothing to mount', 'Every saved volume is already mounted.', 'info');
             return;
         }
+        queueTotal = mountQueue.length;
         modalOpener = captureOpener(openerEl, 'all', null);
         nextInQueue();
     }
@@ -926,8 +1138,8 @@
     function startProgress(withPim) {
         var start = Date.now();
         $('#vcm-progress-text').text('Checking the password…');
-        $('#vcm-progress-note').text('This is slow on purpose: it makes guessing passwords slow too.'
-            + (withPim ? ' A PIM makes it slower still.' : '') + ' Cancel stops it; so does a limit of 3 minutes.');
+        $('#vcm-progress-note').text('This is slow on purpose, to make guessing passwords slow.'
+            + (withPim ? ' A PIM can make it slower still.' : '') + ' It stops after 3 minutes at the latest.');
         $('#vcm-progress-fill').css('width', '0');
         $('#vcm-progress').prop('hidden', false);
         var tick = function () {
@@ -992,7 +1204,7 @@
                         if (s.ok && s.volume && s.volume.state === 'mounted') {
                             mounted(s);
                         } else {
-                            dialogError('The other action is over. Enter the password and click Mount.');
+                            dialogError('The other action has finished. Enter the password and click Mount.');
                         }
                     });
                 });
@@ -1016,17 +1228,17 @@
             if (b.ok && b.busy && b.unlocking_for !== null && b.unlocking_for !== undefined) {
                 otherUnlockId = b.unlock_id || '';
                 var left = Math.max(0, UNLOCK_LIMIT + 5 - b.unlocking_for);
-                dialogError('Another volume is still being unlocked (for ' + clock(b.unlocking_for)
-                    + '; it stops by itself within about ' + clock(left) + '), so nothing was done. '
-                    + 'Wait for it, or stop it and try again.');
-                $('#vcm-stop-other').prop('disabled', false).val('Stop that unlock').prop('hidden', false);
+                dialogError('Nothing was done, because another volume is still being unlocked (for '
+                    + clock(b.unlocking_for) + ' so far, at most about ' + clock(left) + ' more). '
+                    + 'Wait for it, or stop it, then try again.');
+                $('#vcm-stop-other').prop('disabled', false).val('Stop the other unlock').prop('hidden', false);
             } else if (b.ok && b.busy) {
-                dialogError('Another action is still running, for example a dismount, so nothing was done. '
+                dialogError('Nothing was done, because another action is still running, such as a dismount. '
                     + 'Please try again in a moment.');
             } else if (!b.ok) {
                 dialogError('Another action was running, so nothing was done. Please try again.');
             } else {
-                dialogError('Another action was running and has just finished. Please try again.');
+                dialogError('Nothing was done, because another action was running. It has just finished. Please try again.');
             }
         });
     }
@@ -1075,6 +1287,7 @@
                 + '" is mounted. Dismount it if you did not want it.');
         }
         if (a.share_error) { notes.push(esc(a.share_error)); }
+        if (a.trim_note) { notes.push(esc(a.trim_note)); }
         (a.failed_dependents || []).forEach(function (f) {
             notes.push('Dependent ' + depLabel(f) + ' could not be started: ' + esc(f.reason));
         });
@@ -1084,7 +1297,14 @@
         }
         refresh();
         var next = function () { if (inQueue) { nextInQueue(); } };
-        if (a.top_folder_blocked && !notes.length) { askTopFolder(a.volume, next); } else { next(); }
+        // The next password dialog waits until a message has been read.
+        if (a.top_folder_blocked && !notes.length) {
+            askTopFolder(a.volume, function () { whenClosed(next); });
+        } else if (notes.length) {
+            whenClosed(next);
+        } else {
+            next();
+        }
     }
 
     /**
@@ -1100,11 +1320,11 @@
         var path = '\\\\' + smbName() + '\\' + v.name;
         swal({
             title: 'Allow writing over the network?',
-            text: 'The share ' + esc(path) + ' gives ' + esc(writers.join(', ')) + ' write access, but the top folder of ' +
-                  esc(v.display_name) + ' belongs to another user, so the share cannot write to it.<br><br>' +
-                  'Set the top folder to owner nobody:users and make it writable? Nothing inside the volume is changed.',
+            text: esc(writers.join(', ')) + ' may write to the share ' + esc(path) + ', but the top folder of ' +
+                  esc(v.display_name) + ' belongs to another user, so writing would fail.<br><br>' +
+                  'Give the top folder to nobody:users and make it writable? The files and folders in it are not changed.',
             type: 'info', html: true, showCancelButton: true,
-            confirmButtonText: 'Set it', cancelButtonText: 'Not now', closeOnConfirm: false, showLoaderOnConfirm: true
+            confirmButtonText: 'Allow writing', cancelButtonText: 'Not now', closeOnConfirm: false, showLoaderOnConfirm: true
         }, function (yes) {
             if (!yes) { done(); return; }
             act({ action: 'fix-top', name: v.name }).then(function (f) {
@@ -1166,6 +1386,7 @@
     function submitMount(event) {
         if (event) { event.preventDefault(); }
         if (mounting || checkingHttp || passwordBlocked()) { return; }   // never send a password the setting forbids
+        showPassword(false);
         // Over plain HTTP, ask once more right before the password leaves the
         // browser; if the setting is on now, show the HTTPS notice instead.
         // Cancel during this check drops it, and nothing is sent.
@@ -1201,7 +1422,7 @@
             data.hidden = $('#vcm-hidden').is(':checked') ? '1' : '0';
             // Mirror the engine's rules before reading or clearing the password (audit B17.1).
             if (!plainMntPath(data.file)) {
-                dialogError('Choose a valid volume file path under /mnt/ (no trailing /, ".." or control characters).');
+                dialogError('Choose a volume file under /mnt/, such as /mnt/user/share/file.hc.');
                 $('#vcm-file').trigger('focus');
                 return;
             }
@@ -1215,7 +1436,7 @@
                 if (!ks.length) { dialogError('Choose a keyfile, or untick "Use keyfiles".'); return; }
                 if (ks.length > MAX_KEYFILES) { dialogError('Too many keyfiles.'); return; }
                 if (ks.some(function (k) { return !plainMntPath(k); })) {
-                    dialogError('A keyfile must be a plain file path under /mnt/.');
+                    dialogError('Choose a keyfile under /mnt/, such as /mnt/disks/usb/my.key.');
                     return;
                 }
                 if (ks.some(function (k) { return sameFile(k, data.file); })) {
@@ -1314,7 +1535,7 @@
         render(lastVolumes);
     }
 
-    var DISMOUNT_WAIT = 'Stopping its dependents first, each within its grace period. This can take a while.';
+    var DISMOUNT_WAIT = 'Its dependents are stopped first, which can take a while.';
 
     /** The spinning stand-in for a lock on the tile and the Main page. */
     function busyLock() {
@@ -1331,14 +1552,63 @@
         return (a.notes || []).filter(function (n) { return !CLEAN_STOP.test(n); }).map(esc).join('<br>');
     }
 
+    /** Did the request end before the dismount did? Then its result is still to come. */
+    function unfinished(a) {
+        return !!(a.still_running || a.timed_out || a.lost);
+    }
+
+    /**
+     * The dismount goes on without this request (long grace periods), or its
+     * answer was lost. Wait until the engine is done, then report from the real
+     * state. done() gets the names that are still not locked, or null when the
+     * server does not answer.
+     */
+    function awaitDismount(names, done) {
+        var failures = 0;
+        (function poll() {
+            setTimeout(function () {
+                act({ action: 'busy' }).then(function (b) {
+                    if (b.ok && b.busy) { failures = 0; poll(); return; }
+                    if (!b.ok && ++failures < 30) { poll(); return; }
+                    act({ action: 'list' }).then(function (l) {
+                        done(l.ok ? (l.volumes || []).filter(function (v) {
+                            return names.indexOf(v.name) >= 0 && v.state !== 'locked';
+                        }) : null);
+                    });
+                });
+            }, 2000);
+        }());
+    }
+
+    /** What to say about volumes that a dismount which outlasted its request left open. */
+    function reportLeftOpen(left) {
+        if (left === null) {
+            message('No answer from the server', 'Reload the page to see whether the dismount finished.', 'warning');
+        } else if (left.length) {
+            message(esc(left.map(function (v) { return v.display_name; }).join(', '))
+                        + (left.length === 1 ? ' is still ' + (left[0].state === 'mounted' ? 'mounted' : 'unlocked') : ' are still open'),
+                    'The dismount did not finish, most likely because something still uses the volume. '
+                    + 'Try again; the message then says what holds it.', 'warning');
+        }
+    }
+
     function dismount(name) {
         if (dismounting[name]) { return; }
+        var label = labelOf(name);
         setDismounting([name], true);
         act({ action: 'dismount', name: name }).then(function (a) {
+            if (unfinished(a)) {
+                awaitDismount([name], function (left) {
+                    setDismounting([name], false);
+                    refresh();
+                    reportLeftOpen(left);
+                });
+                return;
+            }
             setDismounting([name], false);
             refresh();
             if (a.ok) {
-                if (notesOf(a)) { message('Dismounted ' + esc(name), notesOf(a), 'info'); }
+                if (notesOf(a)) { message('Dismounted ' + esc(label), notesOf(a), 'info'); }
                 return;
             }
             if (a.code !== 5) {
@@ -1354,12 +1624,12 @@
             var at = vol && (vol.mounted_at || vol.mount_at);
             var inShare = !!(at && at.indexOf('/mnt/user/') === 0);
             swal({
-                title: esc(name) + ' is still in use',
+                title: esc(label) + ' is still in use',
                 text: 'It stays mounted; nothing was forced.' + heldBy(a)
                     + (a.details && a.details.restored ? '<br>' + esc(a.details.restored) : '')
-                    + '<br><br>Forcing ends these programs and stops containers that use the volume. Unsaved work in them is lost.'
-                    + (inShare ? ' It is mounted inside a share, so this can also stop other containers that use that share,'
-                        + ' and end the network connection of a computer that has a file open there.' : ''),
+                    + '<br><br>Force dismount ends these programs and stops the containers that use the volume. Unsaved work in them is lost.'
+                    + (inShare ? ' The volume is mounted inside a share, so this can also stop other containers that use that share'
+                        + ' and disconnect a computer that has a file open there.' : ''),
                 type: 'warning', html: true,
                 showCancelButton: true, confirmButtonText: 'Force dismount',
                 closeOnConfirm: false, showLoaderOnConfirm: true
@@ -1367,10 +1637,19 @@
                 if (!yes) { return; }
                 setDismounting([name], true);
                 act({ action: 'dismount-force', name: name }).then(function (f) {
+                    if (unfinished(f)) {
+                        swal.close();
+                        awaitDismount([name], function (left) {
+                            setDismounting([name], false);
+                            refresh();
+                            reportLeftOpen(left);
+                        });
+                        return;
+                    }
                     setDismounting([name], false);
                     refresh();
                     if (f.ok) {
-                        message('Dismounted ' + esc(name), notesOf(f) || 'Done.', 'success');
+                        message('Dismounted ' + esc(label), notesOf(f) || 'Done.', 'success');
                     } else {
                         message('Could not dismount', esc(f.error) + heldBy(f), 'error');
                     }
@@ -1385,8 +1664,9 @@
         var deps = [];
         lastVolumes.forEach(function (v) { if (v.name === name) { deps = v.dependents || []; } });
         swal({
-            title: 'Dismount ' + esc(name) + '?',
-            text: deps.length ? 'Its dependents are stopped first: ' + esc(deps.join(', ')) + '.' : 'Nothing is forced.',
+            title: 'Dismount ' + esc(labelOf(name)) + '?',
+            text: (deps.length ? 'Its dependents are stopped first: ' + esc(deps.join(', ')) + '. ' : '') +
+                  'If something still uses the volume, it stays mounted.',
             type: 'warning', html: true, showCancelButton: true, confirmButtonText: 'Dismount'
         }, function (yes) { if (yes) { dismount(name); } });
     }
@@ -1394,7 +1674,7 @@
     function dismountAll() {
         swal({
             title: 'Dismount all volumes?',
-            text: 'Their dependents are stopped first. Nothing is forced.',
+            text: 'Their dependents are stopped first. A volume that is still in use stays mounted.',
             type: 'warning', showCancelButton: true, confirmButtonText: 'Dismount all', closeOnConfirm: false
         }, function (yes) {
             if (!yes) { return; }
@@ -1404,9 +1684,16 @@
             $('#vcm-dismount-all').prop('disabled', true).val('Dismounting…');
             swal.close();
             act({ action: 'dismount-all' }).then(function (a) {
-                setDismounting(names, false);
-                $('#vcm-dismount-all').prop('disabled', false).val('Dismount all');
-                refresh();
+                var finished = function () {
+                    setDismounting(names, false);
+                    $('#vcm-dismount-all').prop('disabled', false).val('Dismount all');
+                    refresh();
+                };
+                if (unfinished(a)) {
+                    awaitDismount(names, function (left) { finished(); reportLeftOpen(left); });
+                    return;
+                }
+                finished();
                 var lines = (a.results || []).map(function (r) {
                     // A killed or failed dependent is reported here too.
                     return r.ok ? esc(r.message) + (notesOf(r) ? '<br>' + notesOf(r) : '') : esc(r.error) + heldBy(r);
@@ -1487,8 +1774,8 @@
             '<span class="vcm-handle" title="Drag to reorder">&#9776;</span>' +
             '<span class="vcm-dep-name">' + depLabel({ kind: kind, name: name }) +
                 (known ? detail : ' <em>(not found)</em>') + '</span>' +
-            '<label>stop within <input type="number" class="e-grace" min="1" max="600" step="1" value="' + esc(dep.grace) + '"> s</label>' +
-            '<label>then wait <input type="number" class="e-delay" min="0" max="600" step="1" value="' + esc(dep.delay) + '"> s</label>' +
+            '<label title="If it has not stopped by then, it is ended by force.">time to stop <input type="number" class="e-grace" min="1" max="600" step="1" value="' + esc(dep.grace) + '"> s</label>' +
+            '<label title="After starting this one, wait before starting the next.">wait after start <input type="number" class="e-delay" min="0" max="600" step="1" value="' + esc(dep.delay) + '"> s</label>' +
             // Unraid's own warning mark, as on its Docker and Main pages.
             (why.length ? '<span class="vcm-dep-alone" title="' + esc(whyLong.join(' ')) +
                      '"><i class="fa fa-warning orange-text"></i> ' + esc(why.join(', ')) + '</span>' : '') +
@@ -1590,6 +1877,7 @@
             }).join('') + '</optgroup>';
         }
         $('#e-dep-choice').html(html || '<option value="">(nothing else to add)</option>');
+        $('#e-dep-add').prop('disabled', !html);
     }
 
     /**
@@ -1607,11 +1895,10 @@
         });
         var budget = Math.max(20, Math.floor(((options && options.shutdown_timeout) || 90) / 2));
         $('#e-deps-time').prop('hidden', total === 0 || total + others <= budget).text(
-            (others ? 'With the dependents of your other volumes, all dependents together may need '
-                : 'Together these dependents may need ') + (total + others) + ' seconds to stop, but at shutdown or reboot '
-            + 'there are only ' + budget + ' (half of Unraid\'s shutdown time-out, Settings › Disk Settings). '
-            + 'The grace periods are then shortened to fit, and what still runs is stopped by Unraid with its '
-            + 'own short limit. Shorten the grace periods, or raise the time-out.');
+            (others ? 'The dependents of all your volumes together' : 'These dependents together') + ' may need '
+            + (total + others) + ' seconds to stop, but a shutdown or reboot leaves them only ' + budget
+            + ' (half of Unraid\'s shutdown time-out, Settings › Disk Settings), so they would be cut short. '
+            + 'Give them less time to stop, or raise the time-out.');
     }
 
     /**
@@ -1620,11 +1907,10 @@
      */
     function depsAlone() {
         $('#e-deps-alone').prop('hidden', !$('#e-deps .vcm-dep-alone').length).html(
-            '<i class="fa fa-warning orange-text"></i> Marked dependents start on their own and can run before the volume is mounted. They then write into '
-            + 'memory instead of the volume, and <b>the volume can\'t be mounted there afterwards</b>. For a container, '
-            + 'switch off autostart on the Docker tab and set the restart policy to "no" or "on-failure". For a stack, '
-            + 'switch off its autostart in Compose Manager and avoid "restart: always". This plugin starts them after the '
-            + 'mount, and stops one that runs while the volume is locked within a minute.');
+            '<i class="fa fa-warning orange-text"></i> The marked dependents also start on their own, perhaps before the volume is mounted. They then write to '
+            + 'memory instead of the volume, and <b>the volume cannot be mounted there any more</b>. Leave starting them to this '
+            + 'plugin. For a container, switch off autostart on the Docker tab and set the restart policy to "no" or '
+            + '"on-failure". For a stack, switch off autostart in Compose Manager and avoid "restart: always".');
     }
 
     function updateSummaries() {
@@ -1647,7 +1933,8 @@
         if ($('#e-pim').is(':checked')) { unlock.push('PIM'); }
         if ($('#e-ro').is(':checked')) { unlock.push('read-only'); }
         $('#s-unlock').text(unlock.join(', ') + ($('#e-hidden').is(':checked') ? ' · hidden volume' : '') +
-                            ($('#e-idle').is(':checked') ? ' · locks after ' + $('#e-idle-min').val() + ' min idle' : ''));
+                            ($('#e-idle').is(':checked') ? ' · locks after ' + $('#e-idle-min').val() + ' min idle' : '') +
+                            ($('#e-trim').is(':checked') ? ' · gives space back' : ''));
         var deps = depsInPanel().map(depPlain);
         $('#s-deps').text(deps.length ? deps.join(', ') : 'none');
         // Seen also while the section is closed (DOC-7).
@@ -1672,6 +1959,117 @@
             $(this).siblings('.vcm-ro-hint').prop('hidden', !(ro && $(this).val() === 'read-write'));
         });
         $('#e-ro-note').toggle(ro && $('#e-share').val() === 'yes');
+    }
+
+    /**
+     * TRIM would destroy a hidden volume and does nothing on a read-only one,
+     * so what is ticked keeps the others from being ticked. A ticked box always
+     * stays usable: a settings file changed by hand may hold TRIM and read-only.
+     */
+    function applyTrim() {
+        var trim = $('#e-trim'), others = $('#e-hidden, #e-ro');
+        var on = trim.is(':checked');
+        // The reason stands below the box: a phone shows no tooltips.
+        var block = function (box, blocked, why) {
+            box.prop('disabled', blocked).closest('label').find('.vcm-why').text(blocked ? why : '').prop('hidden', !blocked);
+        };
+        block(trim, !on && others.is(':checked'), 'Not possible with a hidden or read-only volume.');
+        others.each(function () { block($(this), on && !this.checked, 'Not possible together with TRIM.'); });
+    }
+
+    /**
+     * The saved volume that opens the hidden volume in this file, if this one
+     * (the outer one) could be written to: Linux cannot protect the hidden one
+     * then. The text of a warning with that name, or ''. Only paths are compared
+     * here, so a link to the same file is not noticed.
+     */
+    function hiddenAtRisk(volumes, own, file, readOnly, hidden, advice) {
+        var inner = !readOnly && !hidden && file ? volumes.filter(function (x) {
+            return x.name !== own && x.hidden && x.file && sameFile(x.file, file);
+        })[0] : null;
+        return inner ? 'This file also holds the hidden volume "' + (inner.display_name || inner.name) +
+                       '". Writing to the outer volume can destroy it. ' + advice : '';
+    }
+
+    function warnHidden(place, text) {
+        $(place).text(text).prop('hidden', !text);
+    }
+
+    /** That warning in the edit panel. When it appears, its section opens, or nobody would see it. */
+    function applyHiddenWarning() {
+        var before = $('#e-hidden-warn').text();
+        var text = hiddenAtRisk((config && config.volumes) || [], editing, fileInPanel(),
+            $('#e-ro').is(':checked'), $('#e-hidden').is(':checked'), 'Tick Read-only.');
+        warnHidden('#e-hidden-warn', text);
+        if (text && text !== before) { $('#f-mount').prop('open', true); }
+    }
+
+    /** And in the mount dialog. */
+    function dialogHiddenWarning(blocked) {
+        var once = mountTarget === null;
+        var v = once ? null : lastVolumes.filter(function (x) { return x.name === mountTarget; })[0];
+        warnHidden('#vcm-hidden-warn', blocked || !(once || v) ? '' : once
+            ? hiddenAtRisk(lastVolumes, null, $.trim($('#vcm-file').val()), $('#vcm-read-only').is(':checked'),
+                           $('#vcm-hidden').is(':checked'), 'Tick Read-only.')
+            : hiddenAtRisk(lastVolumes, v.name, v.file, v.read_only, v.hidden,
+                           'Cancel, and tick Read-only under Edit › Mount options first.'));
+    }
+
+    /**
+     * TRIM destroys a hidden volume, and nobody can detect one, so the person has
+     * to say that this file holds none. Then yes() is called, otherwise no().
+     */
+    function askHidden(file, yes, no) {
+        var seq = editSeq;
+        swal({
+            title: 'Switch on TRIM?',
+            text: 'If this file also holds a hidden volume, TRIM will destroy it. The plugin cannot detect one. ' +
+                  'Continue only if you are sure there is none.',
+            type: 'warning', showCancelButton: true, confirmButtonText: 'Switch on'
+        }, function (sure) {
+            if (seq !== editSeq) { return; }   // the form is about something else now
+            if (!sure) { no(); return; }
+            trimFile = file;
+            yes();
+        });
+        focusCancel();
+    }
+
+    /** The volume file as it will be saved. */
+    function fileInPanel() {
+        return $.trim($('#e-file').val());
+    }
+
+    /**
+     * TRIM and a hidden volume of the same file in two saved volumes: why v cannot
+     * be saved, or ''. Only paths are known here; the engine also follows links.
+     */
+    function trimConflict(v) {
+        var label = function (x) { return x.display_name || x.name || 'new volume'; };
+        var other = (v.trim || v.hidden) && config.volumes.filter(function (x) {
+            return x.name !== editing && (v.trim ? x.hidden : x.trim) && sameFile(x.file, v.file);
+        })[0];
+        if (!other) { return ''; }
+        var outer = label(v.trim ? v : other), inner = label(v.trim ? other : v);
+        return '"' + outer + '" has TRIM and "' + inner + '" opens the hidden volume in the same file: '
+            + 'trimming would destroy the hidden volume. Switch TRIM off for "' + outer + '".';
+    }
+
+    /**
+     * Ticking TRIM asks first: it stays unticked until "Switch on" is pressed.
+     * No question if it could not be saved anyway.
+     */
+    function confirmTrim() {
+        var problem = trimConflict(collect());
+        $('#e-trim').prop('checked', false);
+        if (problem) { editError(problem); return; }
+        askHidden(fileInPanel(), function () {
+            // Reset may have filled the form again meanwhile.
+            if ($('#e-hidden, #e-ro').is(':checked')) { return; }
+            $('#e-trim').prop('checked', true);
+            markDirty();
+            toggleFields();
+        }, $.noop);
     }
 
     // ---- Breadcrumb ---------------------------------------------------------
@@ -1708,6 +2106,8 @@
     /** Show only the fields that apply (as in the mockup: hidden, not greyed out). */
     function toggleFields() {
         applyReadOnly();
+        applyTrim();
+        applyHiddenWarning();
         $('.vcm-share-on').toggle($('#e-share').val() === 'yes');
         $('.vcm-mount-share').toggle($('#e-mount-mode').val() === 'share');
         $('#e-keyfiles-box').prop('hidden', !$('#e-use-keyfiles').is(':checked'));
@@ -1764,7 +2164,7 @@
     /** Load the saved settings and the choices, then show the panel for one volume. */
     function openEdit(name) {
         var seq = ++editSeq;
-        $.when(act({ action: 'config' }), act({ action: 'options' })).then(function (c, o) {
+        $.when(act({ action: 'config' }), act({ action: 'options' }), act({ action: 'list' })).then(function (c, o, l) {
             if (seq !== editSeq) { return; }
             if (!c.ok) {
                 message('Could not read the settings', esc(c.error), 'error');
@@ -1780,7 +2180,11 @@
                 return;
             }
 
-            setCrumb(editing ? 'Edit volume ' + editing : 'Add volume');
+            setCrumb(editing ? 'Edit volume ' + (v.display_name || editing) : 'Add volume');
+            // When changes take effect matters only while the volume is open.
+            $('#e-mounted-note').prop('hidden', !((l && l.ok && l.volumes) || lastVolumes).some(function (x) {
+                return editing && x.name === editing && x.state !== 'locked';
+            }));
             $('#e-name').val(v.name);
             $('#e-file').val(v.file);
             $('#e-display').val(v.display_name || '');
@@ -1790,6 +2194,8 @@
             // LIFE-8: off unless saved; ticking it offers 15 minutes.
             $('#e-idle').prop('checked', !!v.idle_lock);
             $('#e-idle-min').val(v.idle_lock || 15);
+            $('#e-trim').prop('checked', !!v.trim);
+            trimFile = v.trim ? v.file : null;
             $('#e-keyfiles').empty();
             $('#e-use-keyfiles').prop('checked', (v.keyfiles || []).length > 0);
             ((v.keyfiles || []).length ? v.keyfiles : ['']).forEach(function (p) { addKeyfileRow(p); });
@@ -1822,7 +2228,7 @@
             toggleFields();
             // A new volume starts folded; an existing one opens the sections
             // that hold settings, so they are seen at once.
-            $('#f-mount').prop('open', !!(v.read_only || v.pim || v.hidden || v.idle_lock || (v.keyfiles || []).length));
+            $('#f-mount').prop('open', !!($('#e-hidden-warn').text() || v.read_only || v.pim || v.hidden || v.idle_lock || v.trim || (v.keyfiles || []).length));
             $('#f-share').prop('open', !!v.share);
             $('#f-deps').prop('open', (v.dependents || []).length > 0);
             $('#f-adv').prop('open', !!(v.display_name && v.display_name !== v.name) || !own);
@@ -1844,7 +2250,7 @@
     /** The volume as the form describes it, in the format of the settings file. */
     function collect() {
         var name = $.trim($('#e-name').val());
-        var v = { name: name, file: $.trim($('#e-file').val()) };
+        var v = { name: name, file: fileInPanel() };
         var display = $.trim($('#e-display').val());
         if (display && display !== name) { v.display_name = display; }
         if ($('#e-mount-mode').val() === 'share') { v.mount_at = $.trim($('#e-mount-at').val()); }
@@ -1852,6 +2258,7 @@
         if ($('#e-hidden').is(':checked')) { v.hidden = true; }
         if ($('#e-pim').is(':checked')) { v.pim = true; }
         if ($('#e-idle').is(':checked')) { v.idle_lock = wholeInt($('#e-idle-min').val()); }
+        if ($('#e-trim').is(':checked')) { v.trim = true; }
         var keyfiles = editKeyfiles();
         if (keyfiles.length) { v.keyfiles = keyfiles; }
         if ($('#e-share').val() === 'yes') {
@@ -1869,20 +2276,25 @@
     /** First checks in the browser, mirroring check_config() in scripts/vcmount (Decision U1, audit B17.1). */
     function check(v) {
         if (!NAME.test(v.name)) { return 'The name may contain only letters, digits, - and _, at most 32 characters.'; }
-        if (!plainMntPath(v.file)) { return 'Choose a valid volume file path under /mnt/ (no trailing /, ".." or control characters).'; }
+        if (!plainMntPath(v.file)) { return 'Choose a volume file under /mnt/, such as /mnt/user/share/file.hc.'; }
         if (v.display_name !== undefined && (Array.from(v.display_name).length > 100 || /[\x00-\x1f\x7f]/.test(v.display_name))) {
-            return 'The display name may be at most 100 characters, with no control characters.';
+            return 'The display name can have at most 100 characters.';
         }
         var taken = config.volumes.some(function (x) { return x.name === v.name && x.name !== editing; });
         if (taken) { return 'Another volume already has the name "' + v.name + '".'; }
         if (v.mount_at !== undefined && !validShareMountAt(v.mount_at)) {
-            return 'Choose a folder inside a share: /mnt/user/<share>/<folder>, with no trailing /, "..", \\ or %.';
+            return 'Choose a folder inside a share, such as /mnt/user/share/folder, without / at the end and without "..", \\ or %.';
         }
         if ((v.keyfiles || []).length > MAX_KEYFILES) { return 'Too many keyfiles (at most ' + MAX_KEYFILES + ').'; }
-        if ((v.keyfiles || []).some(function (k) { return !plainMntPath(k); })) { return 'A keyfile must be a plain file path under /mnt/.'; }
+        if ((v.keyfiles || []).some(function (k) { return !plainMntPath(k); })) { return 'Choose a keyfile under /mnt/, such as /mnt/disks/usb/my.key.'; }
         if ((v.keyfiles || []).some(function (k) { return sameFile(k, v.file); })) { return 'The volume file cannot be its own keyfile.'; }
+        if (v.hidden && v.trim) {
+            return 'A hidden volume cannot be used together with TRIM, which would destroy it.';
+        }
+        var conflict = trimConflict(v);
+        if (conflict) { return conflict; }
         if (v.idle_lock !== undefined && !(v.idle_lock >= 5 && v.idle_lock <= 1440)) {
-            return 'Lock when idle: choose a whole number from 5 to 1440 minutes.';
+            return 'Lock when idle: enter 5 to 1440 minutes, as a whole number.';
         }
         if (v.share && RESERVED_SHARES.indexOf(v.name.toLowerCase()) >= 0) {
             return 'Samba reserves the name "' + v.name + '". Rename the volume to share it.';
@@ -1891,7 +2303,7 @@
         var bad = (v.dependents || []).some(function (d) {
             return !(d.grace >= 1 && d.grace <= 600 && d.delay >= 0 && d.delay <= 600);
         });
-        if (bad) { return 'Each dependent needs a whole stop time of 1 to 600 seconds and a wait of 0 to 600.'; }
+        if (bad) { return 'Dependents: the time to stop can be 1 to 600 seconds, the wait after start 0 to 600.'; }
         return '';
     }
 
@@ -1929,6 +2341,16 @@
         var v = collect();
         var problem = check(v);
         if (problem) { editError(problem); return; }
+        // The answer about a hidden volume belongs to one file; this is another.
+        if (v.trim && v.file !== trimFile) {
+            editError('');
+            askHidden(v.file, function () { apply(back); }, function () {
+                $('#e-trim').prop('checked', false);
+                markDirty();   // Reset may have filled the form again meanwhile
+                toggleFields();
+            });
+            return;
+        }
         var volumes = [];
         var replaced = false;
         config.volumes.forEach(function (x) {
@@ -1938,7 +2360,7 @@
         save(volumes, function () {
             if (back) { closeEdit(); return; }
             editing = v.name;
-            setCrumb('Edit volume ' + v.name);
+            setCrumb('Edit volume ' + (v.display_name || v.name));
         });
     }
 
@@ -1953,7 +2375,7 @@
     function remove() {
         var name = editing;
         swal({
-            title: 'Remove ' + esc(name) + ' from the list?',
+            title: 'Remove ' + esc(labelOf(name)) + ' from the list?',
             text: 'Only the entry is removed. The volume file itself is not touched.',
             type: 'warning', html: true, showCancelButton: true, confirmButtonText: 'Remove'
         }, function (yes) {
@@ -1968,6 +2390,10 @@
         // The password form first (review H1): it must never be left to the browser.
         $('#vcm-mount-form').on('submit', submitMount);
         $('#vcm-stop-other').on('click', stopOther);
+        // The click must not take the cursor out of the password field.
+        $('#vcm-show-password').on('mousedown', function (e) { e.preventDefault(); }).on('click', function () {
+            showPassword($('#vcm-password').attr('type') === 'password');
+        });
         // A changed PIM is checked again.
         $('#vcm-pim').on('input', function () {
             if (!pimWarned) { return; }
@@ -2030,6 +2456,11 @@
             if (e.target.id === 'e-dep-members') { depChoices(); return; }
             // Choosing in the Add list changes nothing until Add is pressed.
             if (e.target.id === 'e-dep-choice') { return; }
+            // The browser reports a ticked box twice; ask once, and change nothing before.
+            if (e.target.id === 'e-trim' && e.target.checked) {
+                if (e.type === 'change') { confirmTrim(); }
+                return;
+            }
             if (e.target.id === 'e-file') { suggestName(); }
             markDirty();
             toggleFields();
@@ -2109,6 +2540,7 @@
         }
         // "Mount a file once": fill an empty name from the chosen file, as "Add volume" does.
         $('#vcm-file').on('input change', suggestOnceName);
+        $('#vcm-file, #vcm-read-only, #vcm-hidden').on('input change', function () { dialogHiddenWarning(passwordBlocked()); });
         $('#e-add').on('click', function () { apply(true); });
         $('#e-apply').on('click', function () { apply(false); });
         // Reset brings back the saved settings and stays, as Unraid's reload does.

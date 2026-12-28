@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Checks</title></head><body>
+<pre id="out">Running…</pre>
+<script>
+// Runs all checks in frames of different widths, one after the other, and sends
+// the result to serve.py (/result). ?quick leaves out the ones that are not about TRIM.
+// ?part1, ?part2 and ?part3 are the three thirds of all checks, to run them side by side.
+const quick = location.search === '?quick';
+const part = n => !/^\?part/.test(location.search) || location.search === '?part' + n;
+const lines = [navigator.userAgent.replace(/.*(Gecko\/|Chrome\/)/, '$1')];
+const say = (...l) => { lines.push(...l); document.querySelector('#out').textContent = lines.join('\n'); };
+const post = o => fetch('/mock', { method: 'POST', body: new URLSearchParams(o) });
+const nap = n => new Promise(r => setTimeout(r, n));
+async function frame(width, dark) {
+  document.querySelector('iframe')?.remove();
+  const f = document.createElement('iframe');
+  f.style.cssText = 'border:0;height:850px;width:' + width + 'px';
+  f.src = '/' + (dark ? '?dark' : '');
+  document.body.append(f);
+  await new Promise(r => f.onload = r);
+  await nap(500);
+  return f;
+}
+/**
+ * The columns must keep their widths (a fault in Firefox, 2026-12-27): touch
+ * every cell the way Unraid's hover rule does and measure, for every kind of
+ * row the table can start with.
+ */
+async function columns(width, first) {
+  const list = { 'an error': { ok: false, error: 'pretend error' }, 'no volumes': { ok: true, volumes: [] } }[first];
+  await post({ reset: 1, answers: JSON.stringify(list ? { list: { a: list } } : {}) });
+  const f = await frame(width), d = f.contentDocument, w = f.contentWindow, table = d.querySelector('table.vcm-manage');
+  const until = async re => {
+    for (let i = 0; i < 60; i++) {
+      if (re.test(d.querySelector('#vcm-rows').textContent)) { return true; }
+      d.dispatchEvent(new w.Event('visibilitychange'));
+      await nap(100);
+    }
+    return false;
+  };
+  const widths = () => [...table.tHead.rows[0].cells].map(c => Math.round(c.getBoundingClientRect().width)).join();
+  const touch = async () => {
+    const seen = new Set([widths()]);
+    for (const td of table.querySelectorAll('td')) {
+      for (const on of [true, false]) {
+        if (on) { td.style.setProperty('overflow', 'visible', 'important'); } else { td.style.removeProperty('overflow'); }
+        await nap(20);
+        seen.add(widths());
+      }
+    }
+    return seen;
+  };
+  let note = '';
+  if (list) {
+    note = await until(/pretend error|No volumes/) ? '' : ' (that row was never seen)';
+    await touch();
+    await post({ answers: '{}' });
+  }
+  if (!await until(/Documents/)) { note += ' (the volumes were never seen)'; }
+  const seen = await touch();
+  say((seen.size === 1 && !note ? 'ok:   ' : 'FAIL: ') + width + ' px, starting with ' + first + note + ': ' + [...seen].join('  |  '));
+}
+async function checks(width, dark, only) {
+  say('=== ' + width + ' px' + (dark ? ', dark' : ''));
+  const f = await frame(width, dark);
+  say(...await f.contentWindow.runChecks(only));
+}
+(async () => {
+  if (!quick && part(1)) {
+    for (const width of [1940, 1100, 900, 600]) {
+      for (const first of ['"Loading"', 'an error', 'no volumes']) { await columns(width, first); }
+    }
+  }
+  await post({ reset: 1 });
+  if (part(2)) await checks(1500, false, quick ? ['hiddenwarn', 'trimedit', 'trimfile', 'trimtwin', 'trimrace', 'trimusage', 'triminfo', 'trimpress', 'trimgone'] : null);
+  if (part(3)) for (const width of [1940, 1100, 900, 768, 375]) {
+    for (const dark of [false, true]) { await checks(width, dark, ['trimusage', 'layout']); }
+  }
+  if (part(3)) await checks(375, true, ['hiddenwarn', 'trimedit', 'trimfile', 'triminfo']);
+  const bad = lines.filter(l => /^FAIL/.test(l)).length;
+  say(bad ? bad + ' FAILED' : 'PASS');
+  await post({ result: JSON.stringify(lines) });
+})();
+</script></body></html>

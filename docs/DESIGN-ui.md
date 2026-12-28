@@ -42,8 +42,8 @@ All below `/usr/local/emhttp/plugins/veracrypt.mount/`:
 - Every page asks `include/action.php` for what it needs, always with a POST request
   that carries the CSRF token.
 - `action.php` accepts a short, fixed list of actions: `list`, `status`, `mount`,
-  `mount-once` (without saving, VOL-5), `dismount`, `dismount-force`, `repair-shares`,
-  `save-config`, `options`. Anything else is refused.
+  `mount-once` (without saving, VOL-5), `dismount`, `dismount-force`, `trim`,
+  `repair-shares`, `save-config`, `options` and a few more. Anything else is refused.
 - For each action it starts `vcmount` with `--json`, **directly from a list of
   arguments, without a shell** (SEC-3), the same way the engine starts `cryptsetup`.
   The volume name is checked against the engine's name pattern first.
@@ -131,6 +131,17 @@ Following the mockups:
 - **Volumes tab.** One row per volume: name, state, where mounted, size and free space,
   share, dependents. Buttons: Mount (opens the password dialog), Dismount, Edit. Below:
   Add volume, Mount a file once (VOL-5), Mount all, Dismount all (VOL-6).
+- **Widths (2026-12-27).** The buttons' column has a fixed width, enough for "Dismount
+  all". Up to 1000 pixels the Dependents column is left out; up to 760 (phones) each
+  volume is a block: name and path, then share and usage, then two wide buttons.
+- **Password field (2026-12-27).** An eye shows the password, as on Unraid's user pages.
+  It is hidden again before anything is sent and whenever the dialog opens or closes.
+- **Mount all** counts in the title ("Mount Photos (2 of 4)"); a message about one volume
+  is closed before the next password is asked for.
+- **Dismount that takes long (2026-12-27).** `action.php` never ends a dismount. After
+  300 seconds it answers `still_running`; the page keeps showing "Dismounting…", asks
+  `busy` every 2 seconds and then reports from the real state. A lost answer is handled
+  the same way.
 - **Dismount that fails (code 5).** One dialog shows which programs hold the volume
   open (a Samba worker means a file open over the network), what forcing ends, and
   whether the share and dependents were put back; it offers Force with Cancel focused,
@@ -151,6 +162,30 @@ Following the mockups:
   and colour with "12m left". When the time is up but something holds the volume open:
   "idle, held open", on the tile an orange hourglass with "held open". One function
   words all three, so they cannot drift apart.
+- **Mount options (2026-12-27)** stand in two groups, "To unlock" and "While mounted", each with a
+  short name and what it means below in small text. A box that another one rules out says why there,
+  not in a tooltip, which a phone does not show. If a saved volume opens the hidden volume in the same
+  file, a warning stands below "Read-only" until it is ticked, and in the mount dialog
+  (`hiddenAtRisk()`); only paths are compared.
+- **TRIM (VOL-9, 2026-12-27).** Edit › Mount options: "Give free space back to the disk
+  (TRIM)", off by default. Ticking it first asks "Switch on TRIM?" and warns of a hidden volume,
+  with Cancel focused; it stays unticked until "Switch on". The answer belongs to one
+  volume file: if another one is chosen, Apply asks again, and Cancel saves nothing and
+  unticks TRIM. TRIM, "hidden volume" and read-only keep each other from being ticked; a
+  ticked box stays usable. Apply refuses TRIM or "hidden volume" if another saved volume
+  with the same file has the other one, and names both; ticking TRIM then says so at once
+  instead of asking. The closed section says "gives space
+  back".
+  - Usage on the Volumes tab gets one fact more, "48 MB on disk", or "freeing space…" while
+    a trim runs, and an orange triangle while the disk is nearly full. The triangle
+    also comes without TRIM; the rest of the cell is as before then.
+  - The information window has the lines "On disk" and "TRIM": the last result and **Free
+    space now**, the progress, or in plain words why nothing is given back
+    (`TRIM_TEXT` in `js/vcmount.js`, one text per `trim_state` of the engine). These lines
+    follow the list while the window is open; the rest of it does not.
+  - **Free space now** sends `trim`, which only starts the work (`vcmount trim <name>
+    --start`). The page shows "freeing space…" from the click on, and asks for the list
+    every 1.5 seconds until it has news, for at most 6 seconds.
 - **Compose stacks (DOC-10, 2026-12-10).** The Add list has two groups, Compose stacks
   and Containers; containers inside a stack only after ticking "Show the containers inside
   stacks too". Details in `docs/DESIGN-stacks.md`, section 3.5.
@@ -172,6 +207,10 @@ Unraid's translation system can be added later.
 3. Edit dialog and saving.
 4. Settings tab, Dashboard tile, Main page section.
 5. The separate security review of the secret handling (SEC-9), before first real use.
+
+**Checking the pages without a server:** `tests/page/` shows the Volumes tab in Unraid's look
+on the development PC, with a pretend engine, and runs its checks in the browser at
+several widths, light and dark, and in Firefox. How to run it: `tests/page/README.md`.
 
 ## 9. Checked on Bob (2026-11-16, read-only)
 

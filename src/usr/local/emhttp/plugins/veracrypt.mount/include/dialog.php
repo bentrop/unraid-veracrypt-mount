@@ -38,14 +38,18 @@ $vcm_display = $GLOBALS['display'] ?? [];
       </div>
       <div id="vcm-password-label" class="vcm-row">
         <label for="vcm-password">Password</label>
-        <div><input type="password" id="vcm-password" name="password" autocomplete="current-password"></div>
+        <!-- The eye is written as on Unraid's own pages (UserEdit.page). While the
+             password is shown, the browser must not send it to a spelling service. -->
+        <div class="vcm-password-field"><input type="password" id="vcm-password" name="password" autocomplete="current-password"
+             spellcheck="false" autocapitalize="off" autocorrect="off"><i id="vcm-show-password" class="fa fa-eye" role="button"
+             tabindex="-1" aria-pressed="false" aria-controls="vcm-password" title="Show password"></i></div>
       </div>
       <!-- What else unlocking needs. For "Mount a file once" each extra is
            switched on by its box; a saved volume shows only its PIM field. -->
       <div id="vcm-opts" class="vcm-opts">
         <!-- The PIM is sent with the password and goes the same way (SEC-1). -->
         <div class="vcm-opt">
-          <label class="vcm-check vcm-once-only"><input type="checkbox" id="vcm-use-pim"> Use PIM</label>
+          <label class="vcm-check vcm-once-only"><input type="checkbox" id="vcm-use-pim"> Use a PIM</label>
           <label for="vcm-pim" class="vcm-saved-only">PIM</label>
           <input type="password" id="vcm-pim" inputmode="numeric" maxlength="9" autocomplete="off">
         </div>
@@ -55,7 +59,7 @@ $vcm_display = $GLOBALS['display'] ?? [];
           <a href="#" id="vcm-keyfile-add"><i class="fa fa-fw fa-plus"></i> Add another keyfile</a>
         </div>
         <label class="vcm-check vcm-once-only"><input type="checkbox" id="vcm-read-only"> Read-only</label>
-        <label class="vcm-check vcm-once-only"><input type="checkbox" id="vcm-hidden"> Open the hidden volume inside</label>
+        <label class="vcm-check vcm-once-only"><input type="checkbox" id="vcm-hidden"> Open the hidden volume in this file</label>
       </div>
       <!-- A saved volume's keyfiles and hidden volume, as rows of the form. -->
       <div id="vcm-keyfile-row" class="vcm-row" hidden>
@@ -63,20 +67,23 @@ $vcm_display = $GLOBALS['display'] ?? [];
         <div id="vcm-keyfile-list" class="vcm-grid-value"></div>
       </div>
       <div id="vcm-hidden-row" class="vcm-row" hidden>
-        <span class="vcm-grid-label">Volume</span>
-        <div class="vcm-grid-value">hidden</div>
+        <span class="vcm-grid-label">Opens</span>
+        <div class="vcm-grid-value">the hidden volume</div>
       </div>
     </div>
-    <p id="vcm-once-note" class="vcm-note">Nothing about this volume is saved or logged.</p>
-    <p id="vcm-dialog-http" class="vcm-warning" hidden>Plain HTTP: the password travels unencrypted.</p>
+    <p id="vcm-once-note" class="vcm-note">Nothing about this volume is saved or logged. If the file also holds a
+       hidden volume, open the outer one read-only.</p>
+    <!-- Linux cannot protect a hidden volume while its outer one is written to. -->
+    <p id="vcm-hidden-warn" class="vcm-warning" hidden></p>
+    <p id="vcm-dialog-http" class="vcm-warning" hidden>This page is open over HTTP: the password crosses your network
+       unencrypted.</p>
     <!-- Review P1: with "require HTTPS" on, a page opened over plain HTTP offers no
          password field at all, so the password cannot leave the browser. -->
-    <p id="vcm-dialog-https" class="vcm-warning" hidden>The setting "Require HTTPS to mount" is on, and this
-       page was opened over plain HTTP. <a id="vcm-https-link" href="#">Open this page over HTTPS</a> to unlock,
-       or use <code>vcmount</code> over SSH.</p>
-    <p id="vcm-pim-warn" class="vcm-warning" hidden>This PIM is very large: unlocking takes many times as long
-       as with VeraCrypt's default, and it is stopped after 3 minutes. Check the PIM, or click
-       <b>Mount anyway</b>.</p>
+    <p id="vcm-dialog-https" class="vcm-warning" hidden>The setting "Require HTTPS to mount" is on, but this
+       page is open over HTTP. <a id="vcm-https-link" href="#">Open it over HTTPS</a>, or unlock over SSH with
+       <code>vcmount</code>.</p>
+    <p id="vcm-pim-warn" class="vcm-warning" hidden>This PIM is very large, so unlocking takes much longer than
+       usual. It is stopped after 3 minutes. Check the PIM, or click <b>Mount anyway</b>.</p>
     <p id="vcm-mount-error" class="vcm-error" hidden></p>
     <!-- Shown while unlocking: checking a password is slow on purpose. -->
     <div id="vcm-progress" class="vcm-progress" hidden>
@@ -87,7 +94,7 @@ $vcm_display = $GLOBALS['display'] ?? [];
     </div>
     <div class="vcm-buttons">
       <input type="submit" id="vcm-mount-submit" value="Mount">
-      <input type="button" id="vcm-stop-other" value="Stop that unlock" hidden>
+      <input type="button" id="vcm-stop-other" value="Stop the other unlock" hidden>
       <input type="button" id="vcm-skip" value="Skip" hidden>
       <input type="button" id="vcm-cancel" value="Cancel">
     </div>

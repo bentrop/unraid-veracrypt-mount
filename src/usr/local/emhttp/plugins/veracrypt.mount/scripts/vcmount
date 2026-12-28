@@ -82,8 +82,9 @@ const LOCK_FILE = RUN_DIR . '/lock';
 // meant for, so a late cancel never stops the next unlock (UI-8, review C3).
 const CANCEL_FILE = RUN_DIR . '/cancel';
 const CANCEL_POLL = 500000;    // microseconds between looks for CANCEL_FILE
-// Holds "<start-time> <token>" while cryptsetup runs, so "busy" can tell a
-// waiting page that an unlock is under way and a cancel names only that unlock.
+// Holds "<start-time> <token>" while a mount looks at the volume files and while
+// cryptsetup runs, so "busy" can tell a waiting page that an unlock is under way
+// and a cancel names only that unlock.
 // No volume name, path, password or PIM.
 const UNLOCKING_FILE = RUN_DIR . '/unlocking';
 // Opaque hex token tying a cancel to one unlock (review C3).
@@ -91,6 +92,9 @@ const UNLOCK_TOKEN_PATTERN = '/\A[0-9a-f]{16,64}\z/';
 // Idle lock (LIFE-8): per watched volume, its kernel device, the read and write
 // counters last seen and since when they have not changed. In RAM only.
 const IDLE_FILE = RUN_DIR . '/idle';
+// The volumes that were mounted by a path with a link in it: name => [the saved
+// path, the file it led to]. See shown_file().
+const LINKED_FILE = RUN_DIR . '/linked';
 const IDLE_MIN = 5;            // minutes, the shortest idle lock time
 const IDLE_MAX = 1440;         // minutes, one day
 // Exists while the idle check fails, so the failure is reported once only.
@@ -108,6 +112,13 @@ const STOP_FILE = RUN_DIR . '/stop';
 const UNLOCK_TIMEOUT = 180;    // cryptsetup checking a password (slow on purpose)
 const KILL_GRACE = 5;          // seconds between asking a timed-out program to stop and ending it
 const TOOL_TIMEOUT = 60;       // every other program
+const MOUNT_TABLE = '/proc/self/mountinfo';   // the kernel's list of what is mounted where, and which part of it
+const LOOK_TIMEOUT = 20;       // all looks of an action at volume files (file_looker()): a disk may have to wake up
+const LOOK_QUIET = 5;          // the same where nobody should wait long: in the minute check, for "trim --start"
+                               // and for the files of other open volumes (file_in_use())
+
+// Giving free space back to the disk. Down here, as it builds on RUN_DIR.
+require __DIR__ . '/trim.php';
 
 const USAGE = <<<TEXT
 Usage:
@@ -135,7 +146,8 @@ Usage:
   vcmount busy                               say whether another vcmount action is running
   vcmount check                              run every minute by cron: stop dependents of
                                              locked volumes (DOC-6), then lock the volumes
-                                             idle for their set time (never forced)
+                                             idle for their set time (never forced) and
+                                             free the space of quiet ones (TRIM)
   vcmount idle-check                         the same (its earlier name)
   vcmount info <name>                        details of one volume: file, encryption,
                                              filesystem, share, dependents, recent log
@@ -143,6 +155,9 @@ Usage:
                                              Btrfs volume writable for its network share
   vcmount fix-permissions <name>             set everything inside a mounted volume to
                                              nobody:users, as Unraid's New Permissions
+  vcmount trim <name> [--start]              give the free space of a mounted volume back to
+                                             the disk (TRIM), if switched on for it; with
+                                             --start in the background
   vcmount privacy                            check activity-logging plugins (PRIV-3): the
                                              exclusion line File Activity needs, if any
   vcmount config                             show the saved settings and their revision
@@ -220,9 +235,13 @@ function load_config(): array
 /**
  * Check settings as they come from the file or from save-config. $source names
  * them in error messages. Returns 'volumes' (indexed by name) and 'settings'.
- * Used for both, so there is only one set of rules (Decision U1).
+ * Used for both, so there is only one set of rules (Decision U1). One difference:
+ * TRIM for a file whose hidden volume is used is refused with $saving. Read from
+ * a file changed by hand it counts as off, so that the other volumes go on working.
+ * Only the paths are compared here, as every action reads the settings, also the
+ * array stop: hidden_twin() looks at the files, where TRIM is about to be used.
  */
-function check_config($data, string $source): array
+function check_config($data, string $source, bool $saving = false): array
 {
     if (!is_array($data) || !is_array($data['volumes'] ?? null)) {
         throw new Fail("$source is not valid.", CODE_USAGE);
@@ -275,11 +294,32 @@ function check_config($data, string $source): array
             'read_only' => !empty($entry['read_only']),
             'hidden' => !empty($entry['hidden']),
             'pim' => !empty($entry['pim']),
+            'trim' => !empty($entry['trim']),
             'keyfiles' => read_keyfiles($name, $entry['keyfiles'] ?? [], $file),
             'dependents' => read_dependents($name, $entry['dependents'] ?? []),
             'share' => read_share($name, $entry['share'] ?? null),
             'idle_lock' => $idle,
         ];
+        // The outer volume holds the hidden one in what looks like its free
+        // space, which is exactly what a trim hands back to the disk.
+        if ($saving && $volumes[$name]['hidden'] && $volumes[$name]['trim']) {
+            throw new Fail("The volume \"$name\" cannot have both \"hidden volume\" and TRIM: trimming would destroy "
+                . 'the hidden volume.', CODE_USAGE);
+        }
+    }
+    // The same danger if they stand in two volumes with one file.
+    $hidden = array_filter($volumes, fn($v) => $v['hidden']);
+    foreach (array_filter($volumes, fn($v) => $v['trim']) as $name => $volume) {
+        foreach ($hidden as $other) {
+            if (!same_file($volume['file'], $other['file'])) {
+                continue;
+            }
+            if ($saving) {
+                throw trim_and_hidden((string) $name, $other['name']);
+            }
+            $volumes[$name]['trim'] = false;
+            break;
+        }
     }
     return ['volumes' => $volumes, 'settings' => $settings];
 }
@@ -448,6 +488,27 @@ function unescape_mount_field(string $field): string
 }
 
 /**
+ * Where Unraid's file system for shares is mounted, and which folder of it is seen
+ * there: ['/mnt/user' => '/', ...]. The closest place comes first. Read here and
+ * not with findmnt, which writes umlauts as \\xc3\\xbc.
+ */
+function share_places(): array
+{
+    $places = [];
+    foreach (@file(MOUNT_TABLE, FILE_IGNORE_NEW_LINES) ?: [] as $line) {
+        // 52 22 0:44 <folder in it> <mount point> <options...> - <type> <source> <options>
+        $fields = explode(' ', $line);
+        $dash = array_search('-', $fields, true);
+        if ($dash !== false && $dash >= 6 && ($fields[$dash + 1] ?? '') === 'fuse.shfs') {
+            // Of several in the same place the last one is seen.
+            $places[rtrim(unescape_mount_field($fields[4]), '/')] = unescape_mount_field($fields[3]);
+        }
+    }
+    uksort($places, fn($a, $b) => strlen((string) $b) <=> strlen((string) $a));
+    return $places;
+}
+
+/**
  * Read the system's mount table. Returns, per kernel device name ("dm-3"),
  * where it is mounted, with which filesystem and whether read-only.
  */
@@ -478,16 +539,64 @@ function read_mounts(): array
     return $mounts;
 }
 
+/** The loop device ("loop2") under an unlocked device, or null. */
+function loop_below(string $dm): ?string
+{
+    // With a cipher chain (AES-Twofish-Serpent) the device stands on one helper
+    // device per further cipher, and only the lowest one on the loop device.
+    $device = $dm;
+    for ($depth = 0; $depth < 4 && strncmp($device, 'dm-', 3) === 0; $depth++) {
+        $slaves = glob("/sys/block/$device/slaves/*");
+        if ($slaves === false || count($slaves) !== 1) {
+            return null;
+        }
+        $device = basename($slaves[0]);
+    }
+    return $device;
+}
+
 /** The volume file behind an unlocked device, as the kernel reports it. */
 function backing_file(string $dm): ?string
 {
-    $slaves = glob("/sys/block/$dm/slaves/*");
-    if ($slaves === false || count($slaves) !== 1) {
-        return null;
-    }
-    $loop = basename($slaves[0]);
-    $file = @file_get_contents("/sys/block/$loop/loop/backing_file");
+    $loop = loop_below($dm);
+    $file = $loop === null ? false : @file_get_contents("/sys/block/$loop/loop/backing_file");
     return $file === false ? null : rtrim($file, "\n");
+}
+
+/**
+ * Does this unlocked device look like a hidden volume? cryptsetup makes it as
+ * large as the header says (TCRYPT_activate()). An ordinary volume is the whole
+ * file but for the headers: 256 KB, or 512 bytes in old TrueCrypt files. A hidden
+ * one lies inside its free space, so it is always smaller; in an old file perhaps
+ * by less than 256 KB, so only exactly these two count. Only the kernel's
+ * sizes are read, so this also holds for volumes that were unlocked by an older
+ * version, and nothing has to be noted about a file mounted once. If it cannot
+ * be told (bytes added to the file, for example), the answer is yes.
+ */
+function looks_hidden(string $dm): bool
+{
+    $loop = loop_below($dm);
+    $sectors = fn(?string $device) => trim((string) @file_get_contents("/sys/block/$device/size"));
+    $volume = $sectors($dm);
+    $file = $loop === null ? '' : $sectors($loop);
+    return !ctype_digit($volume) || !ctype_digit($file) || !in_array((int) $file - (int) $volume, [1, 512], true);
+}
+
+/**
+ * Is this device only a helper below another unlocked volume? For a volume with
+ * a cipher chain cryptsetup creates vcm-<name>_1 and vcm-<name>_2 besides
+ * vcm-<name>. The name alone does not tell ("_1" is allowed in a volume name),
+ * but a device of ours that another one of ours stands on is always a helper.
+ */
+function chain_helper(string $dm): bool
+{
+    $names = glob("/sys/block/$dm/holders/dm-*/dm/name");
+    foreach ($names === false ? [] : $names as $file) {
+        if (strncmp((string) @file_get_contents($file), MAPPER_PREFIX, strlen(MAPPER_PREFIX)) === 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /**
@@ -505,6 +614,9 @@ function live_volumes(): array
             continue;
         }
         $dm = dm_name($device);
+        if ($dm !== null && chain_helper($dm)) {
+            continue;
+        }
         $mount = $dm === null ? null : ($mounts[$dm] ?? null);
         $live[$name] = [
             'dm' => $dm,
@@ -515,6 +627,45 @@ function live_volumes(): array
         ];
     }
     return $live;
+}
+
+/**
+ * The volume file to show: the one that is really open, if the saved path was
+ * changed while the volume is unlocked; otherwise the saved path, also when the
+ * kernel names the same file by its disk or pool, or if it leads there through a
+ * link. That was looked up when it was mounted: the list asks this every few
+ * seconds and must not wait for a disk that does not answer.
+ */
+function shown_file(?array $saved, ?array $live): ?string
+{
+    $path = $saved['file'] ?? null;
+    $open = $live['file'] ?? null;
+    if ($path === null || $open === null) {
+        return $path ?? $open;
+    }
+    return same_file($path, $open) || (linked_files()[$saved['name']] ?? null) === [$path, $open] ? $path : $open;
+}
+
+/** What LINKED_FILE says. */
+function linked_files(): array
+{
+    $data = json_decode((string) read_marker(LINKED_FILE), true);
+    return is_array($data) ? $data : [];
+}
+
+/** Remember for shown_file() where the path of a volume led when it was mounted; null: forget it. */
+function note_linked_file(string $name, ?string $path, ?string $real): void
+{
+    $before = $linked = linked_files();
+    unset($linked[$name]);
+    if ($path !== $real) {
+        $linked[$name] = [$path, $real];
+    }
+    if ($linked === []) {
+        @unlink(LINKED_FILE);
+    } elseif ($linked !== $before) {
+        write_marker(LINKED_FILE, json_encode($linked));
+    }
 }
 
 /** Put the saved settings and the live state of one volume together. */
@@ -537,7 +688,7 @@ function describe(string $name, ?array $saved, ?array $live): array
         'display_name' => $saved['display_name'] ?? $name,
         'saved' => $saved !== null,
         'state' => $state,
-        'file' => $saved['file'] ?? ($live['file'] ?? null),
+        'file' => shown_file($saved, $live),
         'mounted_at' => $mounted_at,
         'mount_at' => $saved['mount_at'] ?? null,
         'filesystem' => $live['filesystem'] ?? null,
@@ -549,6 +700,7 @@ function describe(string $name, ?array $saved, ?array $live): array
         'pim' => $saved['pim'] ?? false,
         'keyfiles' => $saved['keyfiles'] ?? [],
         'hidden' => $saved['hidden'] ?? false,
+        'trim' => $saved['trim'] ?? false,
         // Names for display; a stack is marked as one.
         'dependents' => array_map(fn($d) => dep_name($d) . ($d['kind'] === 'stack' ? ' (stack)' : ''),
                                   $saved['dependents'] ?? []),
@@ -559,7 +711,9 @@ function describe(string $name, ?array $saved, ?array $live): array
         // it although its time is up. Minutes, so the list changes only once
         // a minute and the pages are not drawn again every few seconds.
         'idle_lock' => $saved['idle_lock'] ?? null,
-    ] + idle_view($name, $state === 'mounted' ? ($saved['idle_lock'] ?? null) : null, $live['dm'] ?? null);
+    ] + idle_view($name, $state === 'mounted' ? ($saved['idle_lock'] ?? null) : null, $live['dm'] ?? null)
+      // TRIM: sizes on the disk, what could be freed and why not.
+      + trim_view($saved, $live);
 }
 
 /** All volumes: the saved ones first, then anything mounted without saving. */
@@ -621,7 +775,7 @@ function command_list(bool $json): int
 /**
  * For a mounted saved volume, what a mount answer would have warned about, in
  * the same fields: a share that is not open, dependents that are not running,
- * and a top folder the share cannot write to. The web page uses it when the
+ * a top folder the share cannot write to, and TRIM left off. The web page uses it when the
  * mount's own answer was lost (audit B8). Empty for any other volume.
  */
 function mount_problems(string $name, ?array $saved, array $v): array
@@ -646,7 +800,9 @@ function mount_problems(string $name, ?array $saved, array $v): array
         }
     }
     return ['share_error' => $share_error, 'failed_dependents' => $failed,
-            'top_folder_blocked' => $share_error === null && top_folder_blocked($name, $saved)];
+            'top_folder_blocked' => $share_error === null && top_folder_blocked($name, $saved),
+            'trim_note' => in_array($v['trim_state'] ?? null, ['hidden', 'no_answer'], true)
+                ? trim_refusal($name, $v['trim_state'], null) : null];
 }
 
 function command_status(array $args, bool $json): int
@@ -769,11 +925,12 @@ function program(string $name): string
  * $group: start it as a process group of its own and end the whole group, so
  *   no program it started is left behind (compose.sh and the docker compose
  *   below it, which holds Compose Manager's stack lock; audit 2026-12-10 S3).
- * $give_way: end it as soon as stop_requested() (audit 2026-12-10 S2).
+ * $give_way: end it as soon as stop_requested() (audit 2026-12-10 S2), or as
+ *   soon as the function given here says so.
  */
 function run(array $command, int $timeout, $stdin = null, bool $show_errors = false,
              bool $cancellable = false, ?string $cancel_token = null,
-             bool $group = false, bool $give_way = false): array
+             bool $group = false, bool|callable $give_way = false): array
 {
     // Ctrl+C, a closed terminal or a stop signal also reach cryptsetup, which
     // ignores them until its key derivation ends. Catch them here instead and
@@ -806,7 +963,7 @@ function run(array $command, int $timeout, $stdin = null, bool $show_errors = fa
 /** The body of run(); $stop is set by run()'s signal handlers. */
 function run_watched(array $command, int $timeout, $stdin, bool $show_errors,
                      bool $cancellable, bool &$stop, ?string $cancel_token,
-                     bool $group = false, bool $give_way = false): array
+                     bool $group = false, bool|callable $give_way = false): array
 {
     if ($group) {
         // setsid makes the program the leader of a new process group whose
@@ -832,7 +989,10 @@ function run_watched(array $command, int $timeout, $stdin, bool $show_errors,
     $timed_out = false;
     $cancelled = false;
     $gave_way = false;
-    $poll = $cancellable || $give_way;
+    if ($give_way === true) {
+        $give_way = 'stop_requested';
+    }
+    $poll = $cancellable || $give_way !== false;
 
     while ($open !== []) {
         $left = $deadline - microtime(true);
@@ -841,7 +1001,7 @@ function run_watched(array $command, int $timeout, $stdin, bool $show_errors,
             end_child($process, $group, 15);
             break;
         }
-        if ($give_way && stop_requested()) {
+        if ($give_way !== false && $give_way()) {
             $gave_way = true;
             end_child($process, $group, 15);
             break;
@@ -1925,7 +2085,7 @@ function network_open(string $file): ?string
         if (!samba_running()) {
             return null;
         }
-        throw new Fail('Refused: could not ask Samba whether a network client has the volume file open.', CODE_REFUSED);
+        throw new Fail('Refused: Samba did not say whether another computer has the volume file open. Try again.', CODE_REFUSED);
     }
     foreach ($data['open_files'] ?? [] as $key => $open) {
         $path = (string) $key;
@@ -1947,9 +2107,13 @@ function network_open(string $file): ?string
 
 /**
  * Make sure only one vcmount action that changes something runs at a time.
- * A second one stops at once instead of waiting.
+ * A second one stops at once instead of waiting. The exception is a trim: with
+ * $ask it is asked to stop, and the lock is waited for (docs/DESIGN-trim.md),
+ * but not behind another action that got it first: the stop hooks and the page
+ * act on that answer (code 6).
+ * The minute check and "vcmount trim" do not ask.
  */
-function take_lock()
+function take_lock(bool $ask = true)
 {
     ensure_run_dir();
     if (is_link(LOCK_FILE)) {
@@ -1962,9 +2126,30 @@ function take_lock()
         throw new Fail('Could not create the lock file ' . LOCK_FILE . '.', CODE_USAGE);
     }
     @chmod(LOCK_FILE, 0600);
-    if (!flock($handle, LOCK_EX | LOCK_NB)) {
-        fclose($handle);
-        throw new Fail('Another vcmount action is still running.', CODE_IN_PROGRESS);
+    // For a mount from the page this wait uses up to 10 seconds of its margin:
+    // the request may take 300 (VCM_TIMEOUT), and the 270 it gives the engine
+    // with --within count only from when the lock is taken.
+    $first = null;   // when a trim was first seen
+    $last = null;    // and when last
+    for ($looks = 1; !flock($handle, LOCK_EX | LOCK_NB); $looks++) {
+        $now = microtime(true);
+        if ($ask && trim_running() !== null) {
+            $first ??= $now;
+            $last = $now;
+            // Looked at every time: a trim that has just begun may have taken
+            // the request for an old one and removed it.
+            if (!trim_waited_for()) {
+                write_marker(YIELD_FILE, getmypid() . ' ' . process_start((string) getmypid()));
+            }
+        }
+        // More than one look, as a trim holds the lock for a moment before it
+        // says so and after. A stop signal, where it is only noted, ends the wait.
+        $over = $first === null ? $looks >= YIELD_LOOKS : $now - $last >= YIELD_OVER || $now - $first >= YIELD_WAIT;
+        if (!$ask || $GLOBALS['vcm_stop'] || $over) {
+            fclose($handle);
+            throw new Fail('Another action is still running. Try again in a moment.', CODE_IN_PROGRESS);
+        }
+        usleep(100000);
     }
     return $handle;
 }
@@ -1990,17 +2175,25 @@ function mount_points(): array
  * On Unraid the same file is reachable as /mnt/user/<share>/... and as
  * /mnt/<disk or pool>/<share>/.... Both count as the same file here. That can
  * refuse a mount that would have been safe, never the other way round.
+ *
+ * Other names of the file (a hard link, a folder mounted elsewhere) are only
+ * found if the disks answer. An open file that does not within LOOK_QUIET seconds
+ * is not counted, or one dead network folder would block every mount. $file
+ * itself is awake: do_mount() has just resolved its path.
  */
-function file_in_use(string $file): ?string
+function file_in_use(string $file, callable $look): ?string
 {
     $paths = glob('/sys/block/loop*/loop/backing_file');
+    $files = [];
     foreach ($paths === false ? [] : $paths as $path) {
         $backing = rtrim((string) @file_get_contents($path), "\n");
-        if ($backing !== '' && same_file($backing, $file)) {
-            return basename(dirname($path, 2));
+        if ($backing !== '') {
+            $files[basename(dirname($path, 2))] = $backing;
         }
     }
-    return null;
+    // A hidden volume must not be opened beside its outer one.
+    $found = find_same_file($file, $files, $look, LOOK_QUIET);
+    return $found !== null && $found['how'] === 'same' ? $found['key'] : null;
 }
 
 /**
@@ -2018,6 +2211,244 @@ function same_file(string $one, string $two): bool
     }
     $through_user_share = in_array($a[1], ['user', 'user0'], true) || in_array($b[1], ['user', 'user0'], true);
     return $through_user_share && $a[2] === $b[2];
+}
+
+/**
+ * Look at volume files, all at once: a sleeping disk or a dead network mount
+ * must not cost the others their answer. Returns path => what was seen: 'state'
+ * is 'there', 'gone', or 'unknown' if there was no answer before $until or
+ * $give_way() said so. A file that is there has its 'id', its 'path' without
+ * links, in 'share' the id of what lies at its place in the share (null:
+ * nothing, or it has no such place) and, for a path through a share, in 'disk' the
+ * id that the same file has on its disk (null: not such a path). An 'unknown' one
+ * has its 'id' if only the rest did not answer. May wake disks. Not with run() or PHP's own
+ * functions: they would wait for a dead mount for ever, and with them the lock.
+ */
+function look_at_files(array $paths, float $until, ?callable $give_way): array
+{
+    // The size as well, should a file system give a number to two files.
+    $script = <<<'SH'
+        "$0" -L -c %d:%i:%s -- "$2" && path=$("$1" -e -- "$2") || exit
+        case $path in
+            /mnt/user/*|/mnt/user0/*) share=- ;;
+            /mnt/*/*) share=$("$0" -L -c %d:%i:%s -- "/mnt/user/${path#/mnt/*/}") ;;
+            *) share=- ;;
+        esac
+        # Unraid's file system for shares gives files numbers of its own, but says
+        # on which disk one lies. It may be mounted in other places as well.
+        disk=$("$3" --absolute-names --only-values -n system.LOCATION -- "$path" 2>/dev/null) || disk=
+        if [ -n "$disk" ]; then
+            case $path in
+                /mnt/user/*|/mnt/user0/*) inside=/${path#/mnt/*/} ;;
+                *) inside=
+                   shift 3   # what is left: share_places(), a place and its folder in turn
+                   while [ $# -ge 2 ]; do
+                       case $path in "$1"/*) inside=${2%/}${path#"$1"}; break ;; esac
+                       shift 2
+                   done ;;
+            esac
+            # Without its place there the disk itself would be looked at, the same for all files.
+            [ -n "$inside" ] && disk=$("$0" -L -c %d:%i:%s -- "/mnt/$disk$inside" 2>/dev/null) || disk=
+        fi
+        printf '%s\n%s\n%s\n' "$share" "$disk" "$path"
+        SH;
+    $tool = function (string $name): string {
+        try {
+            return program($name);
+        } catch (Fail $e) {
+            return program('false');   // then only what the others say
+        }
+    };
+    $places = [];
+    foreach (share_places() as $place => $folder) {
+        array_push($places, (string) $place, $folder);
+    }
+    $processes = $text = $open = $seen = [];
+    foreach ($paths as $path) {
+        $seen[$path] = ['state' => 'unknown'];
+        $process = proc_open([program('env'), 'LC_ALL=C', program('sh'), '-c', $script, program('stat'), program('realpath'),
+                              $path, $tool('getfattr'), ...$places], [['file', '/dev/null', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes);
+        if (!is_resource($process)) {
+            continue;
+        }
+        $processes[$path] = $process;
+        foreach ([1, 2] as $n) {
+            stream_set_blocking($pipes[$n], false);
+            $open["$n$path"] = $pipes[$n];
+            $text["$n$path"] = '';
+        }
+    }
+    while ($open !== [] && microtime(true) < $until && ($give_way === null || !$give_way())) {
+        $read = $open;
+        $write = $except = null;
+        if (@stream_select($read, $write, $except, 0, 100000) === false) {
+            usleep(50000);   // interrupted by a signal
+            continue;
+        }
+        foreach ($read as $key => $pipe) {
+            $text[$key] .= (string) fread($pipe, 8192);
+            if (feof($pipe)) {
+                fclose($pipe);
+                unset($open[$key]);
+            }
+        }
+    }
+    foreach ($processes as $path => $process) {
+        if (preg_match('/\A([0-9:]+)\n/', $text["1$path"], $m)) {
+            $seen[$path]['id'] = $m[1];
+        }
+        if (isset($open["1$path"]) || isset($open["2$path"])) {
+            // Left behind if it cannot be ended: PHP waits only in proc_close(),
+            // not when it forgets $process (tried again after the audit of 2026-12-27).
+            proc_terminate($process, 9);
+            continue;
+        }
+        proc_close($process);
+        $gone = preg_match('/: (No such file or directory|Not a directory)\s*\z/', $text["2$path"]) === 1;
+        if (preg_match('/\A([0-9:]+)\n([0-9:]+|-|)\n([0-9:]*)\n(\/.+)\n\z/s', $text["1$path"], $m) && ($m[2] !== '' || $gone)) {
+            $seen[$path] = ['state' => 'there', 'id' => $m[1], 'path' => $m[4],
+                            'share' => $m[2] === '' || $m[2] === '-' ? null : $m[2],
+                            'disk' => $m[3] === '' ? null : $m[3]];
+        } elseif ($text["1$path"] === '' && $gone) {
+            $seen[$path] = ['state' => 'gone'];
+        }
+    }
+    array_map('fclose', $open);
+    return $seen;
+}
+
+/**
+ * One limit for all looks of an action, and no file looked at twice that has
+ * answered. Returns the function that find_same_file() asks: paths in, path =>
+ * what look_at_files() saw out. The time runs from the first look on; $at_most
+ * limits a single one further. A later one gets a second even if the time is over
+ * by then: what is awake answers at once, also a disk that was silent before.
+ */
+function file_looker(float $seconds, ?callable $give_way = null): callable
+{
+    $seen = [];
+    $until = null;
+    return function (array $paths, ?float $at_most = null) use (&$seen, &$until, $seconds, $give_way): array {
+        $now = microtime(true);
+        $until ??= $now + $seconds;
+        $end = max(min($until, $now + ($at_most ?? $seconds)), $now + min(1, $seconds));
+        $silent = array_filter(array_unique($paths), fn($path) => ($seen[$path]['state'] ?? 'unknown') === 'unknown');
+        foreach (look_at_files($silent, $end, $give_way) as $path => $now_seen) {
+            $seen[$path] = $now_seen + ($seen[$path] ?? []);   // an id stays known
+        }
+        return $seen;
+    };
+}
+
+/**
+ * Could these two paths be the same volume file, for the rule that TRIM and a
+ * hidden volume exclude each other? 'same'; 'moved': the same path below two
+ * disks or pools, but one is not there now, so the file may have moved; 'unknown':
+ * a disk did not answer in time; null: two files. $seen: what look_at_files()
+ * saw of both.
+ */
+function same_volume_file(string $one, string $two, array $seen): ?string
+{
+    $a = $seen[$one];
+    $b = $seen[$two];
+    if (same_file($one, $two) || (isset($a['id'], $b['id']) && $a['id'] === $b['id'])) {
+        return 'same';   // whatever else did not answer
+    }
+    if ($a['state'] === 'unknown' || $b['state'] === 'unknown') {
+        return 'unknown';
+    }
+    if ($a['state'] === 'there' && $b['state'] === 'there') {
+        // A file on a disk also has its place in the share, and that may be what
+        // the other path means by another name (/mnt/rootshare/...). And one in a
+        // share lies on a disk, where it may have a second name (a hard link). Not
+        // 'share' with 'share': two disks can have a file each at the same place.
+        return same_file($a['path'], $b['path']) || $a['share'] === $b['id'] || $b['share'] === $a['id']
+            || $a['disk'] === $b['id'] || $b['disk'] === $a['id'] || ($a['disk'] !== null && $a['disk'] === $b['disk'])
+            ? 'same' : null;
+    }
+    $below = fn(string $path) => preg_replace('#\A/mnt/[^/]+/#', '', $path);
+    return $below($one) === $below($two) || $below($a['path'] ?? $one) === $below($b['path'] ?? $two) ? 'moved' : null;
+}
+
+/**
+ * Which of $others (key => path) could be the same volume file? Returns its key
+ * and what same_volume_file() says, or null. One that is certain goes first, so
+ * that a disk that does not answer never hides it. Looks at the files, unless the
+ * paths decide, so only for a mount and where TRIM is about to be allowed, used
+ * or saved. $look and $at_most: see file_looker().
+ */
+function find_same_file(string $file, array $others, callable $look, ?float $at_most = null): ?array
+{
+    foreach ($others as $key => $path) {
+        if (same_file($file, $path)) {
+            return ['key' => $key, 'how' => 'same'];   // no disk is woken for this
+        }
+    }
+    if ($others === []) {
+        return null;
+    }
+    $seen = $look([$file, ...array_values($others)], $at_most);
+    $found = [];
+    foreach ($others as $key => $path) {
+        $how = same_volume_file($file, $path, $seen);
+        if ($how !== null) {
+            $found[$how] ??= ['key' => $key, 'how' => $how];
+        }
+    }
+    return $found['same'] ?? $found['moved'] ?? $found['unknown'] ?? null;
+}
+
+/**
+ * Who says that this file may hold a hidden volume: a saved volume that opens
+ * it as hidden, or another volume that is open now and looks like one? Asked
+ * under the lock whenever TRIM is about to be allowed or used for the file.
+ * Returns the name and what same_volume_file() said, or null.
+ */
+function hidden_twin(string $name, string $file, array $volumes, array $live, callable $look): ?array
+{
+    $names = $files = [];
+    foreach ($volumes as $other) {
+        if ($other['hidden']) {
+            $names[] = $other['name'];
+            $files[] = $other['file'];
+        }
+    }
+    foreach ($live as $other => $open) {
+        if ((string) $other !== $name && $open['dm'] !== null && $open['file'] !== null && looks_hidden($open['dm'])) {
+            $names[] = (string) $other;
+            $files[] = $open['file'];
+        }
+    }
+    $found = find_same_file($file, $files, $look);
+    return $found === null ? null : ['name' => $names[$found['key']], 'how' => $found['how']];
+}
+
+/**
+ * The refusal for TRIM and a hidden volume in one file. $how: see
+ * same_volume_file(). A disk that did not answer is not called a conflict.
+ */
+function trim_and_hidden(string $trim, string $hidden, string $how = 'same'): Fail
+{
+    return $how === 'unknown' ? no_answer($trim, $hidden)
+        : new Fail("\"$trim\" has TRIM and \"$hidden\" opens the hidden volume in the same file: "
+            . "trimming would destroy the hidden volume. Switch TRIM off for \"$trim\"." . file_doubt($how), CODE_USAGE);
+}
+
+/** The refusal if it could not be found out whether two volumes have the same file. */
+function no_answer(string $one, string $two): Fail
+{
+    $fail = new Fail("Could not check whether \"$one\" and \"$two\" have the same file, where TRIM would destroy a hidden "
+        . 'volume: a disk or network folder did not answer in time. A disk that was asleep is awake by now, so try again.',
+        CODE_REFUSED);
+    $fail->details = ['reason' => 'no_answer'];
+    return $fail;
+}
+
+/** What to add to a refusal if two files are only probably the same. */
+function file_doubt(string $how): string
+{
+    return $how !== 'moved' ? '' : ' (One of the two files is not there at the moment, so it may have been moved to the '
+        . 'place of the other. If they are two files, connect its disk or correct its path, then try again.)';
 }
 
 /**
@@ -2107,13 +2538,12 @@ function lock_again(string $mapper): bool
 
 /**
  * Unlock and mount one volume (docs/DESIGN-engine.md, section 7).
- * Whatever goes wrong, the steps already taken are undone.
+ * Whatever goes wrong, the steps already taken are undone. $token: what a cancel
+ * for this unlock carries. $look: see file_looker().
  */
-function do_mount(string $name, string $file, string $point, bool $read_only,
-                  array $keyfiles = [], bool $pim = false, bool $hidden = false,
-                  ?string $unlock_id = null): void
+function do_mount(string $name, string $file, string $point, bool $read_only, array $keyfiles,
+                  bool $pim, bool $hidden, string $token, bool $trim, callable $look): void
 {
-    $token = $unlock_id ?? bin2hex(random_bytes(16));
     // A very early cancel for this exact unlock may have arrived before we
     // took the lock; any other cancel marker belongs to an earlier unlock (review C3).
     $existing_cancel = read_marker(CANCEL_FILE);
@@ -2137,7 +2567,7 @@ function do_mount(string $name, string $file, string $point, bool $read_only,
     if (file_exists($device) || is_link($device)) {
         throw new Fail("Refused: \"$name\" is already unlocked or mounted.", CODE_REFUSED);
     }
-    $loop = file_in_use($real);
+    $loop = file_in_use($real, $look);
     if ($loop !== null) {
         throw new Fail("Refused: the volume file is already in use on this server (as $loop).", CODE_REFUSED);
     }
@@ -2145,10 +2575,11 @@ function do_mount(string $name, string $file, string $point, bool $read_only,
     // VOL-7: mounting here while Windows has it open would corrupt the volume.
     $client = network_open($real) ?? ($real === $file ? null : network_open($file));
     if ($client !== null) {
-        throw new Fail("Refused: the volume file is open over the network ($client).", CODE_REFUSED);
+        throw new Fail("Refused: another computer has the volume file open ($client). Close it there first.", CODE_REFUSED);
     }
-    // Check once more in case a cancel or stop signal arrived during the checks above.
-    if ($GLOBALS['vcm_stop'] || cancel_matches($token)) {
+    // Check once more in case a cancel or a stop arrived during the checks above.
+    // They can take long.
+    if (stop_requested() || cancel_matches($token)) {
         if (cancel_matches($token)) {
             @unlink(CANCEL_FILE);
         }
@@ -2172,6 +2603,11 @@ function do_mount(string $name, string $file, string $point, bool $read_only,
     }
     if ($read_only) {
         $command[] = '--readonly';
+    }
+    // Let trims through to the disk. Checked again here, whatever the caller
+    // says: never for a hidden volume, and a read-only one frees nothing.
+    if ($trim && !$hidden && !$read_only) {
+        $command[] = '--allow-discards';
     }
     $command[] = $real;
     $command[] = $mapper;
@@ -2256,6 +2692,11 @@ function do_mount(string $name, string $file, string $point, bool $read_only,
         );
     }
 
+    // Not by the plugin and not by others, such as somebody's "fstrim -a".
+    if ($trim && !in_array($found, TRIM_FILESYSTEMS, true) && !trim_shut_off((string) dm_name($device))) {
+        log_event("\"$name\" still accepts TRIM, although its file system must not be trimmed: do not run fstrim on it", true);
+    }
+
     // Unlocking can take minutes. Look again at what may have changed
     // meanwhile: the mount location (audit S1) and a network client opening
     // the volume file (VOL-7, audit S12). And a copy of a mounted XFS volume:
@@ -2274,7 +2715,7 @@ function do_mount(string $name, string $file, string $point, bool $read_only,
         check_mount_point($point);
         $client = network_open($real) ?? ($real === $file ? null : network_open($file));
         if ($client !== null) {
-            throw new Fail("Refused: the volume file was opened over the network ($client) while it was being unlocked.", CODE_REFUSED);
+            throw new Fail("Refused: another computer opened the volume file ($client) while it was being unlocked. Close it there first.", CODE_REFUSED);
         }
         if ($GLOBALS['vcm_stop']) {
             throw new Fail('Unlocking was cancelled.', CODE_UNLOCK_FAILED);
@@ -2339,7 +2780,7 @@ function do_mount(string $name, string $file, string $point, bool $read_only,
             );
         }
         throw new Fail(
-            "The volume was unlocked, but its filesystem could not be mounted.\n"
+            "The volume was unlocked, but its file system could not be mounted.\n"
             . trim($r['err']) . "\n"
             . 'If the volume was not closed cleanly, check its file system first: '
             . ([
@@ -2355,6 +2796,7 @@ function do_mount(string $name, string $file, string $point, bool $read_only,
         );
     }
     clear_idle_entry($name);
+    clear_trim_state($name);   // if it was last locked by hand, on the same device number
 }
 
 /** The ID (UUID) of the file system on a device, read from the device itself. */
@@ -2451,7 +2893,7 @@ function command_mount(array $args, array $options, bool $json): int
         $saved = false;
         $volume = [
             'file' => $options['file'], 'mount_at' => "/mnt/addons/$name", 'read_only' => false,
-            'hidden' => $options['hidden'], 'pim' => $options['pim'],
+            'hidden' => $options['hidden'], 'pim' => $options['pim'], 'trim' => false,
             'keyfiles' => $keyfiles, 'dependents' => [], 'share' => null,
         ];
     } else {
@@ -2484,13 +2926,14 @@ function command_mount(array $args, array $options, bool $json): int
 
     // The web page adds --over-http when the password came over plain HTTP.
     if ($options['over_http'] && setting('require_https', SETTINGS['require_https'])) {
-        throw new Fail('Refused: the setting "require HTTPS" is on. Open the page over HTTPS to unlock.', CODE_REFUSED);
+        throw new Fail('Refused: the setting "Require HTTPS to mount" is on. Open the page over HTTPS to unlock.', CODE_REFUSED);
     }
 
     $lock = take_lock();
     // A save between reading the settings and taking the lock: start again
     // with the new ones (audit 2026-11-27c S8).
-    if ($saved && (load_config()[$name] ?? null) !== $volume) {
+    $config = load_config();
+    if ($saved && ($config[$name] ?? null) !== $volume) {
         throw new Fail("The settings of \"$name\" changed just now. Try again.", CODE_REFUSED);
     }
     // Catch stop signals across the whole mount so a signal never cuts off the
@@ -2501,15 +2944,44 @@ function command_mount(array $args, array $options, bool $json): int
     set_deadline($options);   // the page's time limit: waits of stacks fit in it
     $previous_signals = defer_signals();
     try {
+        // One time limit for every look at a volume file from here on, and a
+        // stop or Cancel ends the wait for a disk. So the unlock is noted now:
+        // "cancel-unlock" and the pages find it there. do_mount() notes it again
+        // when the password check begins.
+        $token = $options['unlock_id'] ?? bin2hex(random_bytes(16));
+        write_marker(UNLOCKING_FILE, time() . ' ' . $token);
+        $cancelled = fn() => stop_requested() || cancel_matches($token);
+        $look = file_looker(LOOK_TIMEOUT, $cancelled);
+        // A hidden volume lies in what the outer one takes for free space.
+        if (!$saved && $volume['hidden']) {
+            $found = find_same_file($volume['file'], array_column(array_filter($config, fn($v) => $v['trim']), 'file', 'name'), $look);
+            if ($found !== null && $found['how'] === 'unknown') {
+                throw $cancelled() ? new Fail('Unlocking was cancelled.', CODE_UNLOCK_FAILED)
+                    : no_answer((string) $found['key'], $name);
+            }
+            if ($found !== null) {
+                throw new Fail("Refused: \"{$found['key']}\" has the same file and TRIM switched on, which would destroy "
+                    . "the hidden volume. Switch TRIM off for \"{$found['key']}\" first." . file_doubt($found['how']), CODE_REFUSED);
+            }
+        }
+        // The settings hold only what the paths show. Before the disk is allowed
+        // to take trims, look at the files.
+        $trim = $volume['trim'] && !$volume['hidden'] && !$read_only;
+        $twin = $trim ? hidden_twin($name, $volume['file'], $config, live_volumes(), $look) : null;
+        $trim_note = null;
         try {
+            // Not first in do_mount(): it would wait for the volume's own disk.
+            if ($cancelled()) {
+                throw new Fail('Unlocking was cancelled.', CODE_UNLOCK_FAILED);
+            }
             do_mount($name, $volume['file'], $volume['mount_at'], $read_only,
-                     $volume['keyfiles'], $volume['pim'], $volume['hidden'], $options['unlock_id']);
+                     $volume['keyfiles'], $volume['pim'], $volume['hidden'], $token, $trim && $twin === null, $look);
         } catch (Fail $e) {
             if ($saved) {
                 $reasons = [
                     CODE_UNLOCK_FAILED => 'could not unlock',
                     CODE_REFUSED => 'refused by a safety check',
-                    CODE_FILESYSTEM => 'filesystem could not be mounted',
+                    CODE_FILESYSTEM => 'file system could not be mounted',
                 ];
                 $reason = $reasons[$e->getCode()] ?? 'error';
                 // A cancel (also by the array-stop hooks) and the time limit are no
@@ -2526,7 +2998,20 @@ function command_mount(array $args, array $options, bool $json): int
         $failed = [];
         $share_error = null;
         if ($saved) {
+            // The path as the kernel names it, as that is what is compared later.
+            note_linked_file($name, $volume['file'], live_volumes()[$name]['file'] ?? null);
             log_event("mounted \"$name\"" . ($read_only ? ' read-only' : ''));
+            if ($twin !== null) {
+                // For the pages, as long as it is mounted. Not whose hidden
+                // volume it is: that may be one mounted once.
+                $dm = (string) dm_name(MAPPER_DIR . '/' . MAPPER_PREFIX . $name);
+                $why = $twin['how'] === 'unknown' ? 'no_answer' : 'hidden';
+                save_trim_state($name, ['why' => $why] + trim_state($name, $dm));
+                // The same words for both reasons: the log is copied to the flash
+                // drive and into diagnostics, and must not hint at a hidden volume.
+                log_event("TRIM stays off for \"$name\" until the next mount; its information window shows why");
+                $trim_note = trim_refusal($name, $why, null);
+            }
             // The share comes before the dependents; a share that fails does not
             // hold them back.
             if ($volume['share'] !== null) {
@@ -2546,7 +3031,8 @@ function command_mount(array $args, array $options, bool $json): int
             $v = describe($name, $saved ? $volume : null, live_volumes()[$name] ?? null);
             echo json_encode(
                 ['ok' => true, 'code' => $code, 'volume' => $v, 'share_error' => $share_error, 'failed_dependents' => $failed,
-                 'top_folder_blocked' => $share_error === null && top_folder_blocked($name, $saved ? $volume : null)],
+                 'top_folder_blocked' => $share_error === null && top_folder_blocked($name, $saved ? $volume : null),
+                 'trim_note' => $trim_note],
                 JSON_UNESCAPED_SLASHES
             ), "\n";
             return $code;
@@ -2560,12 +3046,16 @@ function command_mount(array $args, array $options, bool $json): int
         foreach ($failed as $f) {
             fwrite(STDERR, "Dependent " . ($f['kind'] === 'stack' ? 'stack ' : '') . "\"{$f['name']}\" could not be started: {$f['reason']}\n");
         }
+        if ($trim_note !== null) {
+            echo "Note: $trim_note\n";
+        }
         if ($share_error === null && top_folder_blocked($name, $saved ? $volume : null)) {
             echo "Note: the share cannot write yet, because the volume's top folder belongs to another user.\n",
                  "To let it, run: vcmount fix-top $name   (only the top folder is changed)\n";
         }
         return $code;
     } finally {
+        @unlink(UNLOCKING_FILE);   // refused or cancelled before the password check
         restore_signals($previous_signals);
     }
 }
@@ -2854,9 +3344,12 @@ function end_programs(array $holders): array
  * $live is the volume's entry from live_volumes().
  * $force: if the volume is still in use, end what holds it open and try
  * again. Without it a busy volume stays mounted. Never "lazy" either way.
+ * $trim_seconds: how long freeing its space (TRIM) may take, if that is worth
+ * it; what it took is taken off. Null: never, as when forced or at a stop.
  * Returns notes on what else happened, for example a dependent that was killed.
  */
-function do_dismount(string $name, ?array $volume, ?array $live, bool $force, bool $first_pass = false): array
+function do_dismount(string $name, ?array $volume, ?array $live, bool $force, bool $first_pass = false,
+                     ?float &$trim_seconds = null): array
 {
     // $first_pass: the first, unforced round of a forced "dismount all"
     // (audit 2026-11-27c S1.4). A volume still in use is then neither logged
@@ -2907,6 +3400,12 @@ function do_dismount(string $name, ?array $volume, ?array $live, bool $force, bo
     $stopped_deps = stop_dependents($name, $volume['dependents'] ?? []);
     $notes = array_merge($notes, array_column($stopped_deps, 'message'));
 
+    // Now nobody should be using it any more: give its free space back to the
+    // disk. Nothing about it goes into the notes: the page opens a window for them.
+    if ($trim_seconds !== null && !$force && $saved && ($live['mounted_at'] ?? null) !== null) {
+        trim_at_dismount($volume, $live, $share_closed, $trim_seconds);
+    }
+
     // Dismount. A volume can be mounted in more than one place; take them all.
     for ($round = 0; $round < 5 && $live !== null && $live['mounted_at'] !== null; $round++) {
         $point = $live['mounted_at'];
@@ -2951,6 +3450,10 @@ function do_dismount(string $name, ?array $volume, ?array $live, bool $force, bo
             // back its share and dependents (audit 2026-11-27c B2), except while
             // the array or Docker is being stopped.
             $back = '';
+            // An array or Docker stop that began during the trim may not show
+            // here yet, so they may come back for a moment. That corrects
+            // itself: its hook gets the lock next and stops them, or it gets
+            // code 6 and writes STOP_FILE, which ends the starting, and asks again.
             if (!$force && !$first_pass && $saved && !stop_requested() && array_started()) {
                 $back = restore_after_busy($name, $volume, $point, !empty($live['read_only']),
                                            array_column($stopped_deps, 'key'));
@@ -3006,6 +3509,8 @@ function do_dismount(string $name, ?array $volume, ?array $live, bool $force, bo
         log_event("dismounted \"$name\"");
     }
     clear_idle_entry($name);
+    note_linked_file($name, null, null);
+    trim_volume_ended($name, $live, $saved);
     return $notes;
 }
 
@@ -3161,8 +3666,10 @@ function restore_after_busy(string $name, array $volume, string $point, bool $re
  * their containers are stopped together, before those volumes are dismounted.
  * So three busy volumes take about as long as one, and none is left out
  * because an earlier one used up the time.
+ *
+ * $trim_seconds: as for do_dismount(), for all volumes together.
  */
-function dismount_all(bool $json, bool $force): int
+function dismount_all(bool $json, bool $force, ?float $trim_seconds): int
 {
     // A fault in the configuration must not keep volumes mounted. Without the
     // configuration every volume counts as "not saved", so nothing is logged.
@@ -3191,7 +3698,7 @@ function dismount_all(bool $json, bool $force): int
         }
         trace("first round: $name");
         try {
-            $notes = do_dismount($name, $config[$name] ?? null, $live, false, $force);
+            $notes = do_dismount($name, $config[$name] ?? null, $live, false, $force, $trim_seconds);
             $results[$name] = [
                 'name' => $name,
                 'ok' => true,
@@ -3250,6 +3757,10 @@ function dismount_all(bool $json, bool $force): int
 
 function command_dismount(array $args, array $options, bool $json): int
 {
+    // Free the space of deleted files on the way (TRIM), but not when forced or
+    // when time is short: at a stop of the array, or with a time limit.
+    $trim_seconds = $options['force'] || $options['array_stop'] || $options['within'] !== null
+        ? null : (float) TRIM_AT_DISMOUNT;
     if ($options['all']) {
         if ($args !== []) {
             throw new Fail('Usage: vcmount dismount --all [--force]', CODE_USAGE);
@@ -3258,7 +3769,7 @@ function command_dismount(array $args, array $options, bool $json): int
         // unless the setting "force_at_array_stop" turns it off (LIFE-10).
         $force = $options['force'] || ($options['array_stop'] && setting('force_at_array_stop', SETTINGS['force_at_array_stop']));
         watch_time($options);
-        return dismount_all($json, $force);
+        return dismount_all($json, $force, $trim_seconds);
     }
     if (count($args) !== 1) {
         throw new Fail('Usage: vcmount dismount <name> [--force]', CODE_USAGE);
@@ -3280,7 +3791,7 @@ function command_dismount(array $args, array $options, bool $json): int
         report($json, $name, "\"$name\" is already locked.");
         return CODE_OK;
     }
-    $notes = do_dismount($name, $volume, $live, $options['force']);
+    $notes = do_dismount($name, $volume, $live, $options['force'], false, $trim_seconds);
     report($json, $name, "Dismounted and locked \"$name\".", $notes);
     return CODE_OK;
 }
@@ -3796,6 +4307,11 @@ function clear_idle_entry(string $name): void
         return;
     }
     unset($state[$name]);
+    save_idle_state($state);
+}
+
+function save_idle_state(array $state): void
+{
     if ($state === []) {
         @unlink(IDLE_FILE);
     } else {
@@ -3913,40 +4429,59 @@ function array_started(): bool
  * that long, dismount and lock it as a normal dismount does (dependents first),
  * never forced. A volume still in use stays mounted, with one notification
  * until it is used again. Does nothing while another action runs.
+ *
+ * Before that it looks whether the disk of a mounted volume is running full
+ * (note_low_disks()). Then, of volumes with TRIM on that were not used for TRIM_QUIET seconds, it
+ * frees the space (docs/DESIGN-trim.md). Such a volume is only locked by a later
+ * check, when no more can be freed. The other volumes are locked first, as a
+ * trim can take long.
  */
 function command_idle_check(array $args, bool $json, array $extra = []): int
 {
     if ($args !== []) {
         throw new Fail('Usage: vcmount idle-check', CODE_USAGE);
     }
-    $watched = array_filter(load_config(), fn($v) => $v['idle_lock'] !== null);
+    $is_watched = fn($v) => $v['idle_lock'] !== null || $v['trim'];
+    $volumes = load_config();
+    $watched = array_filter($volumes, $is_watched);
+    if (array_started() && !stop_requested()) {
+        try {
+            note_low_disks($volumes, live_volumes());
+        } catch (Fail $e) {
+            // Another action runs, or it could not be written down: again in a minute.
+        }
+    }
     if ($watched === [] || !array_started()) {
         if ($watched === [] && read_marker(IDLE_FILE) !== null) {
             @unlink(IDLE_FILE);
         }
         if ($json) {
-            echo json_encode(['ok' => true, 'locked' => []] + $extra), "\n";
+            echo json_encode(['ok' => true, 'locked' => [], 'trimmed' => []] + $extra), "\n";
         }
         return CODE_OK;
     }
     try {
-        $lock = take_lock();
+        $lock = take_lock(false);
     } catch (Fail $e) {
         if ($e->getCode() !== CODE_IN_PROGRESS) {
             throw $e;
         }
         if ($json) {
-            echo json_encode(['ok' => true, 'locked' => [], 'busy' => true] + $extra), "\n";
+            echo json_encode(['ok' => true, 'locked' => [], 'trimmed' => [], 'busy' => true] + $extra), "\n";
         }
         return CODE_OK;   // another action runs; look again in a minute
     }
+    // As in "dismount all": a stop signal ends the whole check, but not in the
+    // middle of a dismount.
+    defer_signals();
     // Read again under the lock (audit 2026-11-27c S8).
-    $watched = array_filter(load_config(), fn($v) => $v['idle_lock'] !== null);
+    $watched = array_filter(load_config(), $is_watched);
 
     $live = live_volumes();
     $old = idle_state();
     $state = [];
     $locked = [];
+    $to_trim = [];
     foreach ($watched as $name => $volume) {
         $name = (string) $name;
         $now = time();   // fresh per volume, so a slow dismount does not shorten the next (audit B5)
@@ -3963,11 +4498,18 @@ function command_idle_check(array $args, bool $json, array $extra = []): int
             continue;
         }
         $state[$name] = $entry;
-        if ($now - $entry['since'] < $volume['idle_lock'] * 60) {
+        $quiet = $now - $entry['since'];
+        $lock_due = $volume['idle_lock'] !== null && $quiet >= $volume['idle_lock'] * 60;
+        // The array or Docker is being stopped: the hooks dismount, not this. Or
+        // an action waits, because a dismount here was freeing space.
+        if (stop_requested() || trim_waited_for() || !array_started()) {
             continue;
         }
-        // The array or Docker is being stopped: the hooks dismount, not this.
-        if (stop_requested() || !array_started()) {
+        if ($quiet >= TRIM_QUIET && trim_due_now($volume, $vol)) {
+            $to_trim[$name] = ['live' => $vol, 'lock' => $lock_due];
+            continue;
+        }
+        if (!$lock_due) {
             continue;
         }
         $blockers = idle_blockers($volume, $vol['mounted_at'], $dm);
@@ -3980,7 +4522,9 @@ function command_idle_check(array $args, bool $json, array $extra = []): int
             continue;
         }
         try {
-            do_dismount($name, $volume, $vol, false);
+            // What no quiet moment has freed yet.
+            $trim_seconds = min(TRIM_AT_DISMOUNT, $GLOBALS['vcm_t0'] + TRIM_PER_CHECK - microtime(true));
+            do_dismount($name, $volume, $vol, false, false, $trim_seconds);
             unset($state[$name]);
             $locked[] = $name;
             log_event("\"$name\" was locked after {$volume['idle_lock']} minutes without reads or writes", true, 'normal');
@@ -3991,20 +4535,21 @@ function command_idle_check(array $args, bool $json, array $extra = []): int
             $state[$name] = ['dm' => $dm, 'io' => io_count($dm) ?? $io, 'since' => time(), 'warned' => false];
         }
     }
-    if ($state === []) {
-        @unlink(IDLE_FILE);
-    } else {
-        write_marker(IDLE_FILE, json_encode($state));
+    save_idle_state($state);   // the pages show it, and the rest may take long
+    $trimmed = [];
+    if ($to_trim !== []) {
+        $trimmed = trim_when_quiet($to_trim, $state);
+        save_idle_state($state);
     }
     if ($json) {
-        echo json_encode(['ok' => true, 'locked' => $locked] + $extra), "\n";
+        echo json_encode(['ok' => true, 'locked' => $locked, 'trimmed' => $trimmed] + $extra), "\n";
     }
     return CODE_OK;
 }
 
 /**
  * The minute check as cron runs it: first dependents running while their
- * volume is locked (DOC-6), then the idle lock (LIFE-8). Its output goes
+ * volume is locked (DOC-6), then the idle lock (LIFE-8) and TRIM. Its output goes
  * nowhere, so a failure would go unnoticed. Report the first failure in the
  * log and as an alert, stay quiet while it keeps failing, and say when it
  * works again.
@@ -4204,7 +4749,7 @@ function stray_dependents(): array
         return [];
     }
 
-    $lock = take_lock();
+    $lock = take_lock(false);   // a trim is not interrupted for this; a minute later is soon enough
     // Reload both config and live state under the lock so a concurrent edit
     // or mount is respected (audit S1).
     $config = load_config();
@@ -4336,7 +4881,10 @@ function command_cancel_unlock(array $args, ?string $unlock_id, bool $json, bool
 
 /**
  * Is another vcmount action running right now? Tries the lock without waiting
- * and lets it go at once. The web page uses this after a lost answer.
+ * and lets it go at once. The web page uses this after a lost answer. A trim
+ * on its own does not count, as every other action goes first; one inside a
+ * dismount does. So does an action that waits for a trim to end, also in the
+ * moment before it takes the lock.
  */
 function command_busy(array $args, bool $json): int
 {
@@ -4359,7 +4907,10 @@ function command_busy(array $args, bool $json): int
             }
         }
     }
-    // Seconds since a running password check started, and its opaque token for
+    $trim = $busy ? trim_running() : null;
+    $busy = ($busy && ($trim === null || !$trim['alone'])) || trim_waited_for();
+    // Seconds since a running unlock (looking at files, or the password check)
+    // was noted, and its opaque token for
     // "Stop that unlock", or null (review C3).
     $marker = $busy ? read_unlocking_marker() : null;
     $unlocking_for = $marker !== null ? max(0, time() - $marker['since']) : null;
@@ -4714,6 +5265,9 @@ function volume_for_file(array $v): array
     if ($v['pim']) {
         $out['pim'] = true;   // only that it asks for one, never the PIM itself
     }
+    if ($v['trim']) {
+        $out['trim'] = true;
+    }
     if ($v['keyfiles'] !== []) {
         $out['keyfiles'] = $v['keyfiles'];
     }
@@ -4727,6 +5281,61 @@ function volume_for_file(array $v): array
         $out['idle_lock'] = $v['idle_lock'];
     }
     return $out;
+}
+
+/**
+ * What check_config() cannot see from the paths: refuse to save TRIM for a file
+ * whose hidden volume another entry opens by another way, or that is open right
+ * now. Only what this save makes new is looked at, so that other changes are
+ * neither held up nor wake a disk; what is saved already is checked again
+ * before every use (hidden_twin()).
+ */
+function refuse_trim_on_hidden(array $volumes, array $old, array $live): void
+{
+    $files = fn(array $of, string $what) => array_column(array_filter($of, fn($v) => $v[$what]), 'file');
+    $had_trim = $files($old, 'trim');
+    $had_hidden = $files($old, 'hidden');
+    $look = file_looker(LOOK_TIMEOUT, 'stop_requested');
+    foreach (array_filter($volumes, fn($v) => $v['trim']) as $volume) {
+        $name = $volume['name'];
+        $new = !in_array($volume['file'], $had_trim, true);
+        $hidden = array_filter($volumes, fn($v) => $v['hidden'] && ($new || !in_array($v['file'], $had_hidden, true)));
+        $found = find_same_file($volume['file'], array_column($hidden, 'file', 'name'), $look);
+        if ($found !== null) {
+            throw trim_and_hidden($name, (string) $found['key'], $found['how']);
+        }
+        $open = array_filter($new ? $live : [], fn($v) => $v['dm'] !== null && $v['file'] !== null && looks_hidden($v['dm']));
+        $found = find_same_file($volume['file'], array_map(fn($v) => $v['file'], $open), $look);
+        if ($found !== null) {
+            throw $found['how'] === 'unknown' ? no_answer($name, (string) $found['key'])
+                : new Fail("Refused: \"{$found['key']}\" is open and looks like a hidden volume in the file of \"$name\", "
+                    . "which TRIM would destroy. Leave TRIM off for \"$name\"." . file_doubt($found['how']), CODE_REFUSED);
+        }
+    }
+}
+
+/**
+ * Refuse to save a volume as hidden while its file is open with TRIM. Switching
+ * TRIM off does not help before it is dismounted: Unraid's own TRIM schedule
+ * still reaches the open device. So the device is asked, not the setting, and
+ * the file that is really open is compared, not the saved one.
+ * Only for what this save makes hidden: other changes are not held up, and no
+ * disk is woken for them.
+ */
+function refuse_hidden_in_open_file(array $volumes, array $old, array $live): void
+{
+    $files = fn(array $of) => array_column(array_filter($of, fn($v) => $v['hidden']), 'file', 'name');
+    $open = array_filter($live, fn($v) => $v['dm'] !== null && $v['file'] !== null && trim_discard_limit($v['dm']) !== '0');
+    $look = file_looker(LOOK_TIMEOUT, 'stop_requested');
+    foreach (array_diff($files($volumes), $files($old)) as $hidden => $file) {
+        $found = find_same_file($file, array_map(fn($v) => $v['file'], $open), $look);
+        if ($found !== null) {
+            $name = (string) $found['key'];
+            throw $found['how'] === 'unknown' ? no_answer($name, (string) $hidden)
+                : new Fail("Refused: \"$name\" is open and its device still accepts TRIM, which would destroy the hidden volume "
+                    . "in the same file. Dismount \"$name\" first, then save." . file_doubt($found['how']), CODE_REFUSED);
+        }
+    }
 }
 
 /**
@@ -4748,7 +5357,7 @@ function command_save_config(array $args, ?string $revision, bool $json): int
     if ($text === false || strlen($text) > MAX_CONFIG_SIZE) {
         throw new Fail('The new settings could not be read or are too large.', CODE_USAGE);
     }
-    $checked = check_config(json_decode($text, true), 'The new configuration');
+    $checked = check_config(json_decode($text, true), 'The new configuration', true);
 
     $out = [
         'settings' => $checked['settings'],
@@ -4773,12 +5382,15 @@ function command_save_config(array $args, ?string $revision, bool $json): int
     } catch (Fail $e) {
         $old = [];   // a broken old file must not block saving a good new one
     }
-    foreach (array_keys(live_volumes()) as $name) {
+    $live = live_volumes();
+    foreach (array_keys($live) as $name) {
         $name = (string) $name;
         if (isset($old[$name]) && !isset($checked['volumes'][$name])) {
             throw new Fail("\"$name\" is mounted. Dismount it before you rename or remove it.", CODE_REFUSED);
         }
     }
+    refuse_trim_on_hidden($checked['volumes'], $old, $live);
+    refuse_hidden_in_open_file($checked['volumes'], $old, $live);
 
     $path = config_path();
     $dir = dirname($path);
@@ -4808,13 +5420,14 @@ function parse_args(array $args): array
         '--json' => 'json', '--read-only' => 'read_only', '--all' => 'all',
         '--force' => 'force', '--array-stop' => 'array_stop', '--over-http' => 'over_http',
         '--pim' => 'pim', '--no-pim' => 'no_pim', '--no-password' => 'no_password', '--hidden' => 'hidden',
+        '--start' => 'start',
     ];
     $values = ['--file' => 'file', '--name' => 'name', '--revision' => 'revision', '--within' => 'within',
                '--unlock-id' => 'unlock_id'];
     $options = [
         'json' => false, 'read_only' => false, 'all' => false, 'force' => false, 'array_stop' => false,
         'over_http' => false, 'pim' => false, 'no_pim' => false, 'no_password' => false, 'hidden' => false,
-        'file' => null, 'name' => null, 'revision' => null, 'keyfile' => [], 'within' => null, 'unlock_id' => null,
+        'start' => false, 'file' => null, 'name' => null, 'revision' => null, 'keyfile' => [], 'within' => null, 'unlock_id' => null,
     ];
     $plain = [];
     while ($args !== []) {
@@ -4883,6 +5496,8 @@ function main(array $argv): int
                 return command_fix_top($args, $json);
             case 'fix-permissions':
                 return command_fix_permissions($args, $json);
+            case 'trim':
+                return command_trim($args, $options, $json);
             case 'config':
                 return command_config($args, $json);
             case 'save-config':

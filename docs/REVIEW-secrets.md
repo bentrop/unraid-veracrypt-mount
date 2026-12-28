@@ -941,7 +941,7 @@ handler, so the suppressed warning (which would only hold a byte count) goes now
   the middle of a volume when it runs past the time limit (only with grace periods
   above 300 seconds in total, which LIFE-3 already warns about). Nothing is left
   broken: the next dismount continues from the live state. With fix 2 the page shows
-  the real state.
+  the real state. *Changed 2026-12-27: a dismount is no longer ended (section 17).*
 - **2. Low, fixed:** after the time limit the page treated a mount as failed although
   the volume could be mounted. The answer now carries `timed_out`, and the page looks
   at the real state as after a lost answer; the message says that finished work stays.
@@ -1074,3 +1074,16 @@ Bob: engine tests busy, dismount-all, force, dependents; action tests config, mo
 F2 with one dependent stopped by hand; three busy volumes in 17 of 22 seconds.
 Open from its server list: a keyfile-only volume with a PIM; the forum support URL
 for Community Applications.
+
+## 17. Changes to the password dialog (2026-12-27)
+
+Not yet reviewed by a second pair of eyes; to be covered by the next external audit.
+
+- **Show password:** an eye switches the field between hidden and readable, only in the
+  browser. The field is hidden again before the request is sent, when the dialog closes
+  and when it opens, so the browser does not keep it as ordinary form text. Spell
+  checking, capitalising and correcting are off for the field, because some browsers send
+  readable text to an online spelling service.
+- **`vcm_run()`** has a new switch for the three dismount actions only: at the time limit
+  the engine is left running instead of being ended. These actions carry no password or
+  PIM. A mount is still ended at the limit, as before.
