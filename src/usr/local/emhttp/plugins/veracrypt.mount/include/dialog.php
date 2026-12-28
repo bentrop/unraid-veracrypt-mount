@@ -22,6 +22,8 @@ $vcm_display = $GLOBALS['display'] ?? [];
        password into the address. With these, it is never sent at all. -->
   <form id="vcm-mount-form" class="vcm-box" autocomplete="on" method="post" action="about:blank" onsubmit="return false">
     <h3 id="vcm-mount-title">Mount</h3>
+    <p id="vcm-format-intro" class="vcm-format-intro" hidden>This volume has no file system yet, so it cannot be mounted.
+       It can be formatted now. It is locked again, so enter the password once more.</p>
     <input type="text" id="vcm-user" name="username" autocomplete="username" class="vcm-offscreen" tabindex="-1" readonly>
     <!-- Labels beside the fields; rows are display:contents, so hiding a row
          hides its label and field together. -->
@@ -35,6 +37,12 @@ $vcm_display = $GLOBALS['display'] ?? [];
                     data-pickroot="/mnt/" data-pickcloseonfile="true"></div>
         <label for="vcm-name">Name</label>
         <div><input type="text" id="vcm-name" maxlength="32" placeholder="letters, digits, - and _" spellcheck="false" autocomplete="off"></div>
+      </div>
+      <!-- Only after the engine found an unlocked volume to be empty (FS-7). The
+           password was cleared by then, so it is entered again below. -->
+      <div id="vcm-format-row" class="vcm-row" hidden>
+        <label for="vcm-format">File system</label>
+        <div><select id="vcm-format"></select></div>
       </div>
       <div id="vcm-password-label" class="vcm-row">
         <label for="vcm-password">Password</label>
@@ -75,6 +83,12 @@ $vcm_display = $GLOBALS['display'] ?? [];
        hidden volume, open the outer one read-only.</p>
     <!-- Linux cannot protect a hidden volume while its outer one is written to. -->
     <p id="vcm-hidden-warn" class="vcm-warning" hidden></p>
+    <div id="vcm-format-confirm" hidden>
+      <p class="vcm-warning"><b>Formatting erases everything in this volume</b><span id="vcm-format-outer">, also a hidden volume in
+         the same file</span>.
+         If it should contain files, click Cancel: its file system may be damaged.</p>
+      <label class="vcm-check"><input type="checkbox" id="vcm-format-ok"> Erase and format this volume</label>
+    </div>
     <p id="vcm-dialog-http" class="vcm-warning" hidden>This page is open over HTTP: the password crosses your network
        unencrypted.</p>
     <!-- Review P1: with "require HTTPS" on, a page opened over plain HTTP offers no

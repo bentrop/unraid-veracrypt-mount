@@ -40,6 +40,8 @@
 .vcm-box .vcm-grid label { margin: 0; }
 .vcm-box .vcm-grid input[type=text], .vcm-box .vcm-grid input[type=password] { margin-top: 0; }
 /* The eye sits at the end of the password's line, as in Unraid's user form. */
+.vcm-box .vcm-format-intro { margin: 8px 0; text-align: left; }
+.vcm-box #vcm-format { margin: 0; max-width: 100%; }
 .vcm-box .vcm-password-field { display: flex; align-items: center; gap: 8px; }
 .vcm-box .vcm-password-field input[type=text], .vcm-box .vcm-password-field input[type=password] { flex: 1; width: auto; min-width: 0; }
 #vcm-show-password { flex: none; cursor: pointer; width: 1.3em; text-align: center; }

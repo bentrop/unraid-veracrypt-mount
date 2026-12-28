@@ -480,6 +480,14 @@ somebody else). It is refused with code 3 and `details.reason`: a `trim_state` f
 **Tests:** `bash scripts/localtest.sh trim` on the development PC (WSL), and
 `bash scripts/trimtest.sh engine` on the server.
 
+## 10c. Formatting a volume without a file system (FS-7), added 2026-12-28
+
+What it does and why is in `docs/DESIGN-format.md`. The code is in `scripts/format.php`,
+loaded by `vcmount` like `trim.php`. `do_mount()` calls `check_formattable()` when `blkid` finds
+nothing, and `make_filesystem()` as the last step before mounting, after the checks for
+network clients and a cancel. An answer that offers formatting has `details.reason`
+`no_filesystem` with the size and the file systems that fit.
+
 ## 11. Not in this note
 
 Designed when their step comes: automount with

@@ -22,6 +22,7 @@ const VCM_NAME = '/\A[A-Za-z0-9][A-Za-z0-9_-]{0,31}\z/';
 const VCM_PIM = '/\A[1-9][0-9]{0,8}\z/';
 const VCM_UNLOCK_ID = '/\A[0-9a-f]{16,64}\z/';
 const VCM_MAX_KEYFILES = 8;
+const VCM_FORMATS = ['xfs', 'btrfs', 'ext4'];
 
 // Seconds the engine may take. It stops cryptsetup itself after 180.
 const VCM_TIMEOUT = 300;
@@ -142,6 +143,12 @@ function vcm_handle(#[\SensitiveParameter] array &$post, bool $https, string $en
             if (!is_string($pim) || ($pim !== '' && !preg_match(VCM_PIM, $pim))) {
                 return vcm_refuse('The PIM must be a whole number from 1 upwards, without spaces.');
             }
+            // Making a file system in a volume without one (FS-7). The engine
+            // refuses if the volume holds anything.
+            $format = $post['format'] ?? '';
+            if ($format !== '' && !in_array($format, VCM_FORMATS, true)) {
+                return vcm_refuse('That is not a file system the plugin can make.');
+            }
             if ($action === 'mount') {
                 // Mirror the engine's saved-volume rules before starting it,
                 // so a missing or unexpected PIM or an empty password without
@@ -198,6 +205,10 @@ function vcm_handle(#[\SensitiveParameter] array &$post, bool $https, string $en
                 if ($password === '') {
                     $args[] = '--no-password';
                 }
+            }
+            if ($format !== '') {
+                $args[] = '--format';
+                $args[] = $format;
             }
             if ($unlock_id !== '') {
                 $args[] = '--unlock-id';

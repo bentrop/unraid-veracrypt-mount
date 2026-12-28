@@ -1,7 +1,7 @@
 #!/bin/bash
 # trimengine-on-bob.sh: the finished TRIM (docs/DESIGN-trim.md) with real volumes and
 # every file system. Started by "scripts/trimtest.sh engine", which puts this file and the
-# development engine (vcmount, trim.php) into /tmp/vcmount-dev/trimengine on the server.
+# development engine (vcmount, trim.php, format.php) into /tmp/vcmount-dev/trimengine on the server.
 # The throwaway password comes on standard input and never appears in a command line.
 #
 # Why not the engine in the plugin folder: that one works on the server's real volumes.
@@ -75,7 +75,7 @@ cleanup() {
         [ ! -e "$WORK/$g" ] || rmdir "$WORK/$g"
         [ -d "$w" ] || continue
         for f in lock idle linked trimmed trimming yield cancel unlocking stop idle-error stray t-lock t-mark; do rm -f "$w/run/$f"; done
-        for f in vcmount trim.php engine-functions.php volumes.json out err finished; do rm -f "$w/$f"; done
+        for f in vcmount trim.php format.php engine-functions.php volumes.json out err finished; do rm -f "$w/$f"; done
         [ ! -d "$w/run" ] || rmdir "$w/run"
         rmdir "$w"
     done
@@ -251,7 +251,7 @@ trap : PIPE                    # say() notices it and ends; then the clean-up ru
 [ "$(id -u)" = 0 ] || stop "needs root"
 IFS= read -r PW || [ -n "$PW" ] || stop "no password on standard input"
 for p in php cryptsetup fstrim blkid getfattr awk sha256sum; do command -v $p > /dev/null || stop "$p is missing"; done
-for f in vcmount trim.php; do php -l "$HERE/$f" > /dev/null || stop "$HERE/$f is missing or has a fault"; done
+for f in vcmount trim.php format.php; do php -l "$HERE/$f" > /dev/null || stop "$HERE/$f is missing or has a fault"; done
 grep -q '^mdState=STARTED' /proc/mdstat && grep -q '^fsState="Started"' "$STATE" || stop "the array is not started"
 grep -q '^mdResync=0' /proc/mdstat || stop "a parity check or rebuild is running; the engine would not trim"
 [ "$(awk '/^MemAvailable/ { print $2 }' /proc/meminfo)" -gt 4194304 ] || stop "less than 4 GB of memory free"
@@ -311,6 +311,7 @@ for g in $ALL; do
         -e "s|return plain_mnt_path(\$point)\$|return plain_mnt_path(substr_replace(\$point, '/mnt', 0, 4))|" \
         "$HERE/vcmount" > "$W/vcmount"
     sed -e "s|^const TRIM_MIN = [0-9]*;|const TRIM_MIN = 8000000;|" "$HERE/trim.php" > "$W/trim.php"
+    cp "$HERE/format.php" "$W/format.php"
     if [ "$g" = ext4 ]; then   # for the measurement: when it got the lock, and when it says so
         sed -i -e "/^function command_trim(/,/^}/ s|^    \$lock = take_lock(false);|&\n    file_put_contents(RUN_DIR . '/t-lock', sprintf('%.6F', microtime(true)));|" \
             -e "s|^        return trim_pass(|        file_put_contents(RUN_DIR . '/t-mark', sprintf('%.6F', microtime(true)));\n&|" "$W/trim.php"

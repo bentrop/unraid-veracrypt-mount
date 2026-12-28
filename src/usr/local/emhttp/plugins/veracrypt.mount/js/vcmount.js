@@ -1032,6 +1032,7 @@
         var keyfiles = (v && v.keyfiles) || [];
         // Extras: for "Mount a file once" four boxes, each showing its field
         // when ticked; for a saved volume only its PIM field, if it has one.
+        endFormat();
         $('#vcm-name, #vcm-file').val('');
         $('#vcm-hidden, #vcm-read-only, #vcm-use-pim, #vcm-use-keyfiles').prop('checked', false);
         $('#vcm-opts .vcm-once-only').prop('hidden', !once);
@@ -1089,6 +1090,7 @@
         currentUnlockId = '';
         otherUnlockId = '';
         showPassword(false);
+        endFormat();
         $('#vcm-password, #vcm-pim').val('');
         // "Mount a file once" leaves no trace in the page either (audit S10).
         $('#vcm-file, #vcm-name').val('');
@@ -1137,8 +1139,8 @@
     /** Show how long unlocking has taken, against the engine's time limit. */
     function startProgress(withPim) {
         var start = Date.now();
-        $('#vcm-progress-text').text('Checking the password…');
-        $('#vcm-progress-note').text('This is slow on purpose, to make guessing passwords slow.'
+        $('#vcm-progress-text').text(formatting ? 'Checking the password, then formatting…' : 'Checking the password…');
+        $('#vcm-progress-note').text(formatting ? 'On a large volume, formatting can take a few minutes.' : 'This is slow on purpose, to make guessing passwords slow.'
             + (withPim ? ' A PIM can make it slower still.' : '') + ' It stops after 3 minutes at the latest.');
         $('#vcm-progress-fill').css('width', '0');
         $('#vcm-progress').prop('hidden', false);
@@ -1146,7 +1148,8 @@
             var s = Math.floor((Date.now() - start) / 1000);
             $('#vcm-progress-time').text(clock(s));
             $('#vcm-progress-fill').css('width', Math.min(100, s / UNLOCK_LIMIT * 100) + '%');
-            if (s >= UNLOCK_LIMIT) { $('#vcm-progress-text').text('Taking too long, stopping…'); }
+            // With formatting after it, the time says nothing about the password check.
+            if (s >= UNLOCK_LIMIT && !formatting) { $('#vcm-progress-text').text('Taking too long, stopping…'); }
         };
         tick();
         progressTimer = setInterval(tick, 1000);
@@ -1264,12 +1267,53 @@
         });
     }
 
+    /**
+     * The volume was unlocked, is empty and is locked again: offer to make a file
+     * system (FS-7). The engine checks everything again when it is asked to. What
+     * was chosen for "Mount a file once" stays as it is, so that the file that is
+     * formatted is the one that was looked at.
+     */
+    function offerFormat(formats) {
+        dialogError('');
+        $('#vcm-mount-error').prop('hidden', true);
+        formatting = true;
+        $('#vcm-format').empty().append(formats.map(function (f) {
+            return $('<option>').val(f.type).prop('disabled', !f.fits)
+                .text(f.label + (f.fits ? '' : ' (needs ' + Math.round(f.min_bytes / 1048576) + ' MB)'));
+        })).val(formats.filter(function (f) { return f.fits; })[0].type);
+        $('#vcm-format-ok').prop('checked', false);
+        $('#vcm-format-intro, #vcm-format-row, #vcm-format-confirm').prop('hidden', false);
+        // Formatting the hidden volume itself does not reach outside it.
+        $('#vcm-format-outer').prop('hidden', mountTarget === null ? $('#vcm-hidden').is(':checked')
+            : lastVolumes.some(function (x) { return x.name === mountTarget && x.hidden; }));
+        // Its warning covers what these two say.
+        $('#vcm-once-note, #vcm-hidden-warn').prop('hidden', true);
+        $(ONCE_FIELDS).prop('disabled', true);
+        $('#vcm-keyfile-add').prop('hidden', true);
+        $('#vcm-mount-submit').val(submitLabel());
+        $('#vcm-password').trigger('focus');
+    }
+
+    /** Back to an ordinary mount dialog. */
+    function endFormat() {
+        formatting = false;
+        $('#vcm-format-intro, #vcm-format-row, #vcm-format-confirm').prop('hidden', true);
+        $('#vcm-format').empty();
+        $('#vcm-format-ok').prop('checked', false);
+        $(ONCE_FIELDS).prop('disabled', false);
+        $('#vcm-keyfile-add').prop('hidden', false);
+    }
+
+    function submitLabel() {
+        return formatting ? 'Format and mount' : 'Mount';
+    }
+
     function dialogError(text) {
         mounting = false;
         currentUnlockId = '';
         stopProgress();
         $('#vcm-mount-error').text(text).prop('hidden', false);
-        $('#vcm-mount-submit').prop('disabled', false).val('Mount');
+        $('#vcm-mount-submit').prop('disabled', false).val(submitLabel());
         $('#vcm-skip').prop('disabled', false);
     }
 
@@ -1378,6 +1422,9 @@
         }());
     }
 
+    var NOT_FORMATTABLE = ['has_filesystem', 'not_empty', 'unclear', 'read_only', 'hidden', 'too_small', 'format_failed'];
+    var formatting = false;    // the dialog offers to format an empty volume
+    var ONCE_FIELDS = '#vcm-file, #vcm-name, #vcm-use-pim, #vcm-use-keyfiles, #vcm-read-only, #vcm-hidden, #vcm-keyfiles input';
     var mountLabel = '';       // the name of the volume being mounted, for messages
     var httpChecked = false;   // the setting was asked for right before this send
     var checkingHttp = 0;      // a pending pre-send check; Cancel drops it (audit S4)
@@ -1470,6 +1517,12 @@
             pimField.trigger('focus');
             return;
         }
+        if (formatting && !$('#vcm-format-ok').is(':checked')) {
+            pw = null;
+            dialogError('Tick "Erase and format this volume" first, or click Cancel.');
+            $('#vcm-format-ok').trigger('focus');
+            return;
+        }
         // A typo such as 739184 for 739 would run into the time limit.
         if (pim !== '' && Number(pim) > PIM_WARN && !pimWarned) {
             pw = null;
@@ -1488,6 +1541,7 @@
         data.unlock_id = currentUnlockId;
         data.password = pw;
         pw = null;
+        if (formatting) { data.format = $('#vcm-format').val(); }
         data.no_password = data.password === '' ? '1' : '0';
         if (pim !== '') { data.pim = pim; }
         field.val('');
@@ -1508,7 +1562,11 @@
                 settle(name, a.timed_out ? 'timeout' : 'lost');
             } else if (a.code === 6) {
                 otherBusy(name);
+            } else if (!formatting && a.details && a.details.reason === 'no_filesystem') {
+                offerFormat(a.details.formats);
             } else {
+                // Not empty after all, for example formatted meanwhile: nothing to offer any more.
+                if (formatting && NOT_FORMATTABLE.indexOf((a.details || {}).reason) >= 0) { endFormat(); }
                 dialogError(a.error || 'The volume could not be mounted.');
                 field.trigger('focus');
             }

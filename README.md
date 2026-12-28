@@ -91,8 +91,10 @@ dismounts.
   **PIM**, including **hidden volumes**, with **FAT32, exFAT, NTFS, ext2/3/4,
   XFS or Btrfs** inside. FAT32, exFAT and NTFS also open in VeraCrypt on Windows; ext4,
   XFS and Btrfs keep Unix owners and permissions, which containers need, but open only
-  on Linux. (VeraCrypt on Windows creates only the first three; for the others, create
-  the volume with VeraCrypt on Linux.)
+  on Linux. VeraCrypt on Windows creates only the first three. For XFS, Btrfs or ext4,
+  choose the file system **None** there: when you mount the volume, the plugin offers to
+  format it. It does so only if the volume looks empty, and a hidden volume in the same file
+  would be destroyed.
 - **TrueCrypt volumes** (VeraCrypt's predecessor) should open the same way: the unlock
   recognises both formats by itself. Tested only with cryptsetup's official TrueCrypt
   sample volumes, not yet with a real TrueCrypt volume holding files. Not supported:

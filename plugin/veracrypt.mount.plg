@@ -23,6 +23,9 @@ removepkg, so every file it brings is also taken away again.
 <CHANGES>
 ##VeraCrypt Mount
 
+###2026.12.28
+- New: a volume without a file system can be formatted with XFS, Btrfs or ext4 when you mount it. VeraCrypt on Windows cannot make these: create the volume there with the file system "None". Only a volume that looks empty is formatted; one that may be damaged is refused.
+
 ###2026.12.27
 - New: give free space back to the disk (TRIM), switched on per volume. A volume file then takes up only what is really in it. It works by itself when a volume is not used for 3 minutes and when you dismount it, or at once with "Free space now". For ext2/3/4, XFS, Btrfs and exFAT. Not for NTFS, which has to wait for a new Linux driver, and not for FAT32. Never switch it on for a file that also holds a hidden volume, it would be destroyed. Please read "Giving free space back" in the README first.
 - TRIM is new and off until you switch it on. Not tested yet: very large volumes, volumes with several ciphers, Btrfs pools, and Unraid's mover moving the file meanwhile.

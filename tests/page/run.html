@@ -76,7 +76,7 @@ async function checks(width, dark, only) {
   if (part(3)) for (const width of [1940, 1100, 900, 768, 375]) {
     for (const dark of [false, true]) { await checks(width, dark, ['trimusage', 'layout']); }
   }
-  if (part(3)) await checks(375, true, ['hiddenwarn', 'trimedit', 'trimfile', 'triminfo']);
+  if (part(3)) await checks(375, true, ['format', 'hiddenwarn', 'trimedit', 'trimfile', 'triminfo']);
   const bad = lines.filter(l => /^FAIL/.test(l)).length;
   say(bad ? bad + ' FAILED' : 'PASS');
   await post({ result: JSON.stringify(lines) });

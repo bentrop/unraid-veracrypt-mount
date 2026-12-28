@@ -9,15 +9,15 @@
 # install, in one connection:
 #   1. creates the folder /usr/local/emhttp/plugins/veracrypt.mount with the
 #      sub-folders event and scripts (in RAM, gone after a reboot)
-#   2. writes five files into it: event/stopping_docker,
-#      event/unmounting_disks, scripts/vcmount, scripts/trim.php and
+#   2. writes six files into it: event/stopping_docker,
+#      event/unmounting_disks, scripts/vcmount, scripts/trim.php, scripts/format.php and
 #      scripts/volumes.dev.json (a copy of tests/volumes.test.json; while it is there, the hooks make
 #      the engine read it instead of the configuration on the flash drive)
 #   3. makes the first three executable
 #   From then on Unraid runs the two hooks at every array stop.
 #
 # remove, in one connection:
-#   deletes exactly those five files and then the three folders, which must
+#   deletes exactly those six files and then the three folders, which must
 #   be empty by then. Nothing else is deleted.
 #
 # Nothing is installed as a plugin. The flash drive and /mnt are not touched.
@@ -35,6 +35,7 @@ HOOK="event/unmounting_disks"
 HOOK2="event/stopping_docker"
 ENGINE="scripts/vcmount"
 ENGINE_PART="scripts/trim.php"   # loaded by the engine; not executable
+ENGINE_PART2="scripts/format.php"   # the same
 FILES="$PLUGIN_DIR/$HOOK $PLUGIN_DIR/$HOOK2 $PLUGIN_DIR/$ENGINE"
 TEST_DIR="$(stage_tests "$REPO/tests")" || exit 1   # with the test user filled in, see scripts/local.sh
 TEST_CONFIG="volumes.test.json"
@@ -43,10 +44,10 @@ DEV_CONFIG="scripts/volumes.dev.json"
 action="${1:-}"
 case "$action" in
     install)
-        remote="mkdir -p $PLUGIN_DIR && tar -xf - --no-same-owner -C $PLUGIN_DIR && chmod 755 $FILES && ls -l $FILES $PLUGIN_DIR/$ENGINE_PART $PLUGIN_DIR/$DEV_CONFIG"
+        remote="mkdir -p $PLUGIN_DIR && tar -xf - --no-same-owner -C $PLUGIN_DIR && chmod 755 $FILES && ls -l $FILES $PLUGIN_DIR/$ENGINE_PART $PLUGIN_DIR/$ENGINE_PART2 $PLUGIN_DIR/$DEV_CONFIG"
         ;;
     remove)
-        remote="rm $FILES $PLUGIN_DIR/$ENGINE_PART $PLUGIN_DIR/$DEV_CONFIG && rmdir $PLUGIN_DIR/event $PLUGIN_DIR/scripts $PLUGIN_DIR"
+        remote="rm $FILES $PLUGIN_DIR/$ENGINE_PART $PLUGIN_DIR/$ENGINE_PART2 $PLUGIN_DIR/$DEV_CONFIG && rmdir $PLUGIN_DIR/event $PLUGIN_DIR/scripts $PLUGIN_DIR"
         ;;
     *)
         echo "Usage: bash scripts/deployhook.sh <install|remove>"
@@ -61,6 +62,7 @@ if [ "$action" = install ]; then
     echo "         $SOURCE_DIR/$HOOK2"
     echo "         $SOURCE_DIR/$ENGINE"
     echo "         $SOURCE_DIR/$ENGINE_PART"
+    echo "         $SOURCE_DIR/$ENGINE_PART2"
     echo "         $TEST_DIR/$TEST_CONFIG (as $DEV_CONFIG)"
 fi
 echo "Command: $remote"
@@ -71,10 +73,10 @@ if [ "${DRY_RUN:-0}" = 1 ]; then
 fi
 
 if [ "$action" = install ]; then
-    # The five files travel as one tar stream through the SSH connection. The
+    # The six files travel as one tar stream through the SSH connection. The
     # test configuration is renamed on the way.
     tar -cf - --transform "s|^$TEST_CONFIG\$|$DEV_CONFIG|" \
-        -C "$SOURCE_DIR" "$HOOK" "$HOOK2" "$ENGINE" "$ENGINE_PART" -C "$TEST_DIR" "$TEST_CONFIG" \
+        -C "$SOURCE_DIR" "$HOOK" "$HOOK2" "$ENGINE" "$ENGINE_PART" "$ENGINE_PART2" -C "$TEST_DIR" "$TEST_CONFIG" \
         | "$SSH" -o BatchMode=yes "$HOST" "$remote" || true
 else
     "$SSH" -n -o BatchMode=yes "$HOST" "$remote" || true

@@ -13,7 +13,7 @@
 #   1. creates /usr/local/emhttp/plugins/veracrypt.mount with the sub-folders
 #      include, js, css and scripts (in RAM, gone after a reboot)
 #   2. writes the files listed in WEB_FILES below and the engine
-#      (scripts/vcmount, scripts/trim.php). The page then uses the saved volumes on the flash
+#      (scripts/vcmount, scripts/trim.php, scripts/format.php). The page then uses the saved volumes on the flash
 #      drive; a test list (scripts/volumes.dev.json) left from install-test is
 #      removed.
 #      install-test also writes scripts/volumes.dev.json (a copy of
@@ -50,6 +50,7 @@ TEST_DIR="$(stage_tests "$REPO/tests")" || exit 1   # with the test user filled 
 WEB_FILES="VeraCryptMount.page VeraCryptMountVolumes.page VeraCryptMountSettings.page VeraCryptMountDashboard.page VeraCryptMountMain.page include/action.php include/actions.php include/dialog.php js/vcmount.js js/vcsettings.js css/vcmount.css"
 ENGINE="scripts/vcmount"
 ENGINE_PART="scripts/trim.php"   # loaded by the engine; not executable
+ENGINE_PART2="scripts/format.php"   # the same
 DEV_CONFIG="scripts/volumes.dev.json"
 CONFIG_SRC="volumes.test.json"
 [ "${1:-}" = install-demo ] && CONFIG_SRC="volumes.demo.json"
@@ -73,13 +74,13 @@ case "$action" in
         remote="mkdir -p $PLUGIN_DIR/include $PLUGIN_DIR/js $PLUGIN_DIR/css $PLUGIN_DIR/scripts"
         remote="$remote && tar -xf - --no-same-owner -C $PLUGIN_DIR && chmod 755 $PLUGIN_DIR/$ENGINE"
         remote="$remote && $keep"
-        remote="$remote && ls -l$(remote_files $WEB_FILES $ENGINE $ENGINE_PART)"
-        remote="$remote && php -l $PLUGIN_DIR/$ENGINE && php -l $PLUGIN_DIR/$ENGINE_PART && php -l $PLUGIN_DIR/include/actions.php && php -l $PLUGIN_DIR/include/action.php"
+        remote="$remote && ls -l$(remote_files $WEB_FILES $ENGINE $ENGINE_PART $ENGINE_PART2)"
+        remote="$remote && php -l $PLUGIN_DIR/$ENGINE && php -l $PLUGIN_DIR/$ENGINE_PART && php -l $PLUGIN_DIR/$ENGINE_PART2 && php -l $PLUGIN_DIR/include/actions.php && php -l $PLUGIN_DIR/include/action.php"
         remote="$remote && /usr/local/emhttp/plugins/dynamix/scripts/restore_favorites"
         ;;
     remove)
         remote="rm -f$(remote_files $WEB_FILES)"
-        remote="$remote && if [ ! -e $PLUGIN_DIR/event/unmounting_disks ]; then rm -f$(remote_files $ENGINE $ENGINE_PART $DEV_CONFIG); fi"
+        remote="$remote && if [ ! -e $PLUGIN_DIR/event/unmounting_disks ]; then rm -f$(remote_files $ENGINE $ENGINE_PART $ENGINE_PART2 $DEV_CONFIG); fi"
         remote="$remote && rmdir --ignore-fail-on-non-empty $PLUGIN_DIR/include $PLUGIN_DIR/js $PLUGIN_DIR/css $PLUGIN_DIR/scripts $PLUGIN_DIR"
         ;;
     *)
@@ -91,7 +92,7 @@ remote="$remote; echo \"[result code on the server: \$?]\""
 
 echo "Server:  $HOST"
 if [ "$action" != remove ]; then
-    for f in $WEB_FILES $ENGINE $ENGINE_PART; do echo "Sends:   $SOURCE_DIR/$f"; done
+    for f in $WEB_FILES $ENGINE $ENGINE_PART $ENGINE_PART2; do echo "Sends:   $SOURCE_DIR/$f"; done
     echo "Sends:   $TEST_DIR/volumes.test.json (as $DEV_CONFIG.new; install-test uses it if there is no $DEV_CONFIG, install-reset always, install removes it)"
 fi
 echo "Command: $remote"
@@ -104,7 +105,7 @@ fi
 if [ "$action" != remove ]; then
     # One tar stream through the SSH connection. The test configuration is
     # renamed to scripts/volumes.dev.json.new on the way.
-    tar -cf - -C "$SOURCE_DIR" $WEB_FILES $ENGINE $ENGINE_PART \
+    tar -cf - -C "$SOURCE_DIR" $WEB_FILES $ENGINE $ENGINE_PART $ENGINE_PART2 \
         -C "$TEST_DIR" --transform "s|^$CONFIG_SRC\$|$DEV_CONFIG.new|" "$CONFIG_SRC" \
         | "$SSH" -o BatchMode=yes "$HOST" "$remote" || true
 else

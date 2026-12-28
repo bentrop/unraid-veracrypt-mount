@@ -4,6 +4,7 @@
 #
 # Usage:  bash scripts/localtest.sh         everything
 #         bash scripts/localtest.sh trim    only the TRIM sections
+#         bash scripts/localtest.sh format  only those about formatting
 
 set -u
 cd "$(dirname "$0")/.." || exit 1

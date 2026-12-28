@@ -27,7 +27,7 @@ case "${1:-}" in
     paths|filesystems) FILE=trimtest-on-bob.sh; INPUT="$REPO/.secrets/throwaway-password" ;;
     ram) FILE=trimtest-ram-on-bob.sh; INPUT=/dev/null ;;
     engine) FILE=trimengine-on-bob.sh; INPUT="$REPO/.secrets/throwaway-password"
-            REMOTE_DIR=$REMOTE_DIR/trimengine; MORE=(-C "$ENGINE_DIR" vcmount trim.php) ;;
+            REMOTE_DIR=$REMOTE_DIR/trimengine; MORE=(-C "$ENGINE_DIR" vcmount trim.php format.php) ;;
     *) echo "Usage: bash scripts/trimtest.sh <paths|filesystems|ram|engine>"; exit 1 ;;
 esac
 REMOTE=$REMOTE_DIR/$FILE
@@ -36,7 +36,7 @@ POOL="${2:-}"
 [ -z "$POOL" ] || [ "$1" = engine ] || { echo "Only \"engine\" takes a pool"; exit 1; }
 echo "Server:  $HOST"
 echo "Copies:  tests/$FILE to $REMOTE"
-[ ${#MORE[@]} = 0 ] || echo "         the engine from src/ (vcmount, trim.php) to $REMOTE_DIR"
+[ ${#MORE[@]} = 0 ] || echo "         the engine from src/ (vcmount, trim.php, format.php) to $REMOTE_DIR"
 echo "Command: bash $REMOTE $1 $POOL"
 [ "$INPUT" = /dev/null ] || echo "Input:   the throwaway password, through standard input"
 if [ "${DRY_RUN:-0}" = 1 ]; then echo "(preview only, nothing was run)"; exit 0; fi

@@ -119,6 +119,8 @@ const LOOK_QUIET = 5;          // the same where nobody should wait long: in the
 
 // Giving free space back to the disk. Down here, as it builds on RUN_DIR.
 require __DIR__ . '/trim.php';
+// Making a file system in a volume that has none.
+require __DIR__ . '/format.php';
 
 const USAGE = <<<TEXT
 Usage:
@@ -127,6 +129,10 @@ Usage:
   vcmount mount <name> [--read-only]         unlock and mount a saved volume
   vcmount mount --file <path> --name <name> [--read-only] [--keyfile <path>]...
                 [--pim] [--hidden]           mount without saving
+  vcmount mount ... --format <xfs|btrfs|ext4>
+                                             the same for an empty volume without a file
+                                             system, which is made first; refused if the
+                                             volume holds anything
       You are asked for the password and, with a PIM (saved with the volume,
       or --pim), for the PIM after it. Keyfiles are given by path, under
       /mnt/; --keyfile may be repeated. --hidden opens the hidden volume.
@@ -2536,13 +2542,29 @@ function lock_again(string $mapper): bool
     return $r['code'] === 0;
 }
 
+/** Lock a volume again after a fault, and return the fault with the outcome added. */
+function locked_after(Fail $fault, string $mapper): Fail
+{
+    $locked = lock_again($mapper);
+    if (!$locked) {
+        sleep(1);
+        $locked = lock_again($mapper);
+    }
+    $fail = new Fail($fault->getMessage()
+        . ($locked ? ' The volume was locked again.' : ' The volume could NOT be locked again.'), $fault->getCode());
+    $fail->details = $fault->details;
+    return $fail;
+}
+
 /**
  * Unlock and mount one volume (docs/DESIGN-engine.md, section 7).
  * Whatever goes wrong, the steps already taken are undone. $token: what a cancel
- * for this unlock carries. $look: see file_looker().
+ * for this unlock carries. $look: see file_looker(). $format: the file system to
+ * make if the volume has none, or null. $hidden_twin: see check_formattable().
  */
 function do_mount(string $name, string $file, string $point, bool $read_only, array $keyfiles,
-                  bool $pim, bool $hidden, string $token, bool $trim, callable $look): void
+                  bool $pim, bool $hidden, string $token, bool $trim, callable $look,
+                  ?string $format, callable $hidden_twin): void
 {
     // A very early cancel for this exact unlock may have arrived before we
     // took the lock; any other cancel marker belongs to an earlier unlock (review C3).
@@ -2681,15 +2703,19 @@ function do_mount(string $name, string $file, string $point, bool $read_only, ar
     // are mounted with the ext4 driver, which reads them.
     $drivers = ['ntfs' => 'ntfs3', 'exfat' => 'exfat', 'vfat' => 'vfat',
                 'ext2' => 'ext4', 'ext3' => 'ext4', 'ext4' => 'ext4', 'xfs' => 'xfs', 'btrfs' => 'btrfs'];
-    if (!isset($drivers[$found])) {
-        $locked = lock_again($mapper);
-        throw new Fail(
-            'The volume was unlocked, but its file system is not one this plugin mounts'
-            . ($found === '' ? ' (none found)' : " (found: $found)")
-            . '. Supported: FAT32, exFAT, NTFS, ext2/3/4, XFS and Btrfs. '
-            . ($locked ? 'It was locked again.' : 'It could NOT be locked again.'),
-            CODE_FILESYSTEM
-        );
+    try {
+        if ($found === '') {
+            check_formattable($device, $r['code'], $read_only, $format, $hidden_twin);
+            $found = $format;   // made below, after the last checks
+        } elseif ($format !== null) {
+            throw format_fail("The volume already has a file system ($found), so it was not formatted. Mount it as usual.",
+                'has_filesystem', CODE_REFUSED);
+        } elseif (!isset($drivers[$found])) {
+            throw new Fail("The volume was unlocked, but its file system is not one this plugin mounts (found: $found). "
+                . 'Supported: FAT32, exFAT, NTFS, ext2/3/4, XFS and Btrfs.', CODE_FILESYSTEM);
+        }
+    } catch (Fail $e) {
+        throw locked_after($e, $mapper);
     }
 
     // Not by the plugin and not by others, such as somebody's "fstrim -a".
@@ -2702,9 +2728,9 @@ function do_mount(string $name, string $file, string $point, bool $read_only, ar
     // the volume file (VOL-7, audit S12). And a copy of a mounted XFS volume:
     // XFS refuses a second file system with the same ID (audit B14). Btrfs
     // gives such a copy a temporary ID of its own (kernel 6.7 and later).
-    $xfs_uuid = $found === 'xfs' ? filesystem_uuid($device) : '';
+    $xfs_uuid = $found === 'xfs' && $format === null ? filesystem_uuid($device) : '';
     try {
-        if ($found === 'xfs') {
+        if ($xfs_uuid !== '') {
             $twin = xfs_twin($name, $xfs_uuid);
             if ($twin !== null) {
                 throw new Fail("Refused: its file system has the same ID (UUID) as the mounted volume \"$twin\", "
@@ -2720,13 +2746,16 @@ function do_mount(string $name, string $file, string $point, bool $read_only, ar
         if ($GLOBALS['vcm_stop']) {
             throw new Fail('Unlocking was cancelled.', CODE_UNLOCK_FAILED);
         }
-    } catch (Fail $e) {
-        $locked = lock_again($mapper);
-        if (!$locked) {
-            sleep(1);
-            $locked = lock_again($mapper);
+        if ($format !== null) {
+            // The last moment in which a cancel still means "do not erase".
+            if (stop_requested() || cancel_matches($token)) {
+                @unlink(CANCEL_FILE);
+                throw new Fail('Unlocking was cancelled.', CODE_UNLOCK_FAILED);
+            }
+            make_filesystem($device, $format);
         }
-        throw new Fail($e->getMessage() . ($locked ? ' The volume was locked again.' : ' The volume could NOT be locked again.'), $e->getCode());
+    } catch (Fail $e) {
+        throw locked_after($e, $mapper);
     }
 
     // Mount. Never with the "force" option. Once mounting begins, a deferred
@@ -2794,6 +2823,11 @@ function do_mount(string $name, string $file, string $point, bool $read_only, ar
             . ($locked ? 'The volume was locked again.' : 'The volume could NOT be locked again.'),
             CODE_FILESYSTEM
         );
+    }
+    if ($format !== null) {
+        // The new, empty top folder belongs to root. As fix-top does it; should
+        // that fail, the page asks as for any other volume.
+        @chown($point, SHARE_UID) && @chgrp($point, SHARE_GID) && @chmod($point, 0777);
     }
     clear_idle_entry($name);
     clear_trim_state($name);   // if it was last locked by hand, on the same device number
@@ -2923,6 +2957,13 @@ function command_mount(array $args, array $options, bool $json): int
         }
     }
     $read_only = $volume['read_only'] || $options['read_only'];
+    $format = $options['format'];
+    if ($format !== null && !isset(FORMATS[$format])) {
+        throw new Fail('--format needs one of: ' . implode(', ', array_keys(FORMATS)) . '.', CODE_USAGE);
+    }
+    if ($format !== null && $read_only) {
+        throw new Fail('A volume opened read-only cannot be formatted.', CODE_USAGE);
+    }
 
     // The web page adds --over-http when the password came over plain HTTP.
     if ($options['over_http'] && setting('require_https', SETTINGS['require_https'])) {
@@ -2975,7 +3016,10 @@ function command_mount(array $args, array $options, bool $json): int
                 throw new Fail('Unlocking was cancelled.', CODE_UNLOCK_FAILED);
             }
             do_mount($name, $volume['file'], $volume['mount_at'], $read_only,
-                     $volume['keyfiles'], $volume['pim'], $volume['hidden'], $token, $trim && $twin === null, $look);
+                     $volume['keyfiles'], $volume['pim'], $volume['hidden'], $token, $trim && $twin === null, $look, $format,
+                     // The hidden volume itself may be formatted; the outer one would take it along.
+                     fn() => $volume['hidden'] ? null : hidden_twin($name, $volume['file'], $config, live_volumes(),
+                         file_looker(LOOK_TIMEOUT, $cancelled)));
         } catch (Fail $e) {
             if ($saved) {
                 $reasons = [
@@ -2990,6 +3034,10 @@ function command_mount(array $args, array $options, bool $json): int
                     $reason = 'cancelled';
                 } elseif (str_starts_with($e->getMessage(), 'Unlocking took too long')) {
                     $reason = 'unlocking took too long';
+                } elseif (($e->details['reason'] ?? '') === 'no_filesystem') {
+                    $reason = 'it has no file system yet';
+                } elseif (($e->details['reason'] ?? '') === 'format_failed') {
+                    $reason = 'it could not be formatted';
                 }
                 log_event("mount of \"$name\" failed: $reason");
             }
@@ -3000,6 +3048,9 @@ function command_mount(array $args, array $options, bool $json): int
         if ($saved) {
             // The path as the kernel names it, as that is what is compared later.
             note_linked_file($name, $volume['file'], live_volumes()[$name]['file'] ?? null);
+            if ($format !== null) {
+                log_event("formatted \"$name\" with " . FORMATS[$format]['label']);
+            }
             log_event("mounted \"$name\"" . ($read_only ? ' read-only' : ''));
             if ($twin !== null) {
                 // For the pages, as long as it is mounted. Not whose hidden
@@ -3032,10 +3083,13 @@ function command_mount(array $args, array $options, bool $json): int
             echo json_encode(
                 ['ok' => true, 'code' => $code, 'volume' => $v, 'share_error' => $share_error, 'failed_dependents' => $failed,
                  'top_folder_blocked' => $share_error === null && top_folder_blocked($name, $saved ? $volume : null),
-                 'trim_note' => $trim_note],
+                 'trim_note' => $trim_note, 'formatted' => $format],
                 JSON_UNESCAPED_SLASHES
             ), "\n";
             return $code;
+        }
+        if ($format !== null) {
+            echo "Formatted \"$name\" with ", FORMATS[$format]['label'], ".\n";
         }
         echo "Mounted \"$name\" at {$volume['mount_at']}", $read_only ? ' (read-only).' : '.', "\n";
         if ($share_error !== null) {
@@ -5423,11 +5477,12 @@ function parse_args(array $args): array
         '--start' => 'start',
     ];
     $values = ['--file' => 'file', '--name' => 'name', '--revision' => 'revision', '--within' => 'within',
-               '--unlock-id' => 'unlock_id'];
+               '--unlock-id' => 'unlock_id', '--format' => 'format'];
     $options = [
         'json' => false, 'read_only' => false, 'all' => false, 'force' => false, 'array_stop' => false,
         'over_http' => false, 'pim' => false, 'no_pim' => false, 'no_password' => false, 'hidden' => false,
         'start' => false, 'file' => null, 'name' => null, 'revision' => null, 'keyfile' => [], 'within' => null, 'unlock_id' => null,
+        'format' => null,
     ];
     $plain = [];
     while ($args !== []) {
@@ -5517,6 +5572,11 @@ function main(array $argv): int
             ), "\n";
         } else {
             fwrite(STDERR, $e->getMessage() . "\n");
+            if (($e->details['reason'] ?? '') === 'no_filesystem') {
+                fwrite(STDERR, "To format it, give the same command with --format and one of: "
+                    . implode(', ', array_column(array_filter($e->details['formats'], fn($f) => $f['fits']), 'type'))
+                    . ".\nThat erases everything in the volume. If it should contain files, do not: it may be damaged.\n");
+            }
             foreach ($e->details['programs'] ?? [] as $program) {
                 fwrite(STDERR, "  held open by: $program\n");
             }

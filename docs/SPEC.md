@@ -69,7 +69,7 @@ Nothing needs to be installed on the server.
 
 ### Out of scope for version 1
 
-- Creating volumes, changing passwords, changing headers. `cryptsetup` cannot write
+- Creating volumes, changing passwords, changing headers (formatting an empty volume: FS-7). `cryptsetup` cannot write
   VeraCrypt headers; this stays in VeraCrypt on Windows.
 - Encrypted partitions, whole disks and USB drives (may come later if simple).
 - NFS export (not needed).
@@ -190,6 +190,19 @@ Nothing needs to be installed on the server.
   folder to `nobody:users` and `0777`. The information window shows the top folder's
   owner and mode, with "Let the share write" (the same) and "Fix permissions…", which
   after a confirmation runs Unraid's `newperms` on the whole volume in the background.
+- **FS-7 (Agreed 2026-12-28)** A volume without a file system (VeraCrypt's "None") can be
+  formatted with XFS, Btrfs or ext4, the ones VeraCrypt on Windows cannot make: the mount
+  dialog offers it after the password was accepted, `vcmount mount … --format xfs` does it
+  over SSH. The volume is locked while the user decides, so the password is entered again. Only
+  if it is really empty: `blkid` finds nothing and samples of the volume hold only zeros or
+  random data; a damaged file system is refused, not offered. Never for a read-only volume,
+  nor if another volume opens a hidden one in the same file. The new top folder belongs to
+  `nobody:users` (0777), so a share can write at once. Design: `docs/DESIGN-format.md`.
+  - **Passed** on Bob (2026-12-28, `scripts/formattest.sh`), on copies: Btrfs and ext4 in a
+    200 MB volume made on Windows without a file system; XFS in a 400 MB one that was emptied
+    for the test. A damaged XFS was refused; the VeraCrypt headers stayed the same.
+  - **Passed** by the owner on the page (2026-12-28): a volume of 2.7 TB in a file with holes,
+    formatted with XFS from the mount dialog and mounted with its share.
 
 ### 5.4 Mount location and sharing
 
@@ -1022,3 +1035,4 @@ throwaway containers from `alpine:3.21`, run with `scripts/enginetest.sh`).**
 | 2026-12-28 | The version after the audit tested on the server with temporary copies (`scripts/trimtest.sh engine`), on the array and on a ZFS pool: all checks passed. New there: a file reached by a hard link and by a second place outside the shares is recognised, FAT32 and NTFS refuse `fstrim`, and the full-disk warning looks at the right disk. |
 | 2026-12-28 | Second audit (`docs/AUDIT-2026-12-28.md`): ready for release, two small findings, both fixed, and two more found while checking them. (1) Without its place on the disk, two files in a share mounted elsewhere counted as one. (2) The TRIM setting did not name FAT32. (3) A hard link was not recognised if a folder of a share with an umlaut in its name is mounted a second time: `findmnt` writes such names differently, so the engine reads the kernel's mount table itself. (4) The minute check and the list waited for ever for the size of a volume file on a network drive that does not answer (tried with a FUSE mount without a program); now 3 seconds, by a program that can be ended. |
 | 2026-12-28 | The version after the second audit tested on the server (`scripts/trimtest.sh engine`), on the array and on a ZFS pool: all checks passed, now also with the folder of a share mounted in a place with an umlaut in its name. |
+| 2026-12-28 | Volumes without a file system can be formatted with XFS, Btrfs or ext4 from the mount dialog (FS-7, the owner). Before, they were refused with "none found", also when the check itself had failed. |

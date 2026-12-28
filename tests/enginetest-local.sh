@@ -2,8 +2,8 @@
 # enginetest-local.sh: engine tests that need no Unraid server and no password.
 #
 # Usage, on any Linux with php and dmsetup, as root (from Windows: scripts/localtest.sh):
-#   unshare -m --propagation private bash tests/enginetest-local.sh [trim]
-# With "trim" only the TRIM sections run, without it everything.
+#   unshare -m --propagation private bash tests/enginetest-local.sh [trim|format]
+# With "trim" or "format" only those sections run, without it everything.
 #
 # It must run in its own mount namespace (unshare -m): /run, /mnt, /etc/samba and
 # /usr/bin are covered there with throwaway copies, so nothing on this computer
@@ -16,7 +16,7 @@ set -u
 [ "$(id -u)" = 0 ] || { echo "Run as root."; exit 1; }
 [ "$(readlink /proc/self/ns/mnt)" != "$(readlink /proc/1/ns/mnt)" ] || { echo "Run with: unshare -m --propagation private bash $0"; exit 1; }
 ONLY="${1:-}"
-case "$ONLY" in ''|trim) ;; *) echo "There are no tests called \"$ONLY\"."; exit 1 ;; esac
+case "$ONLY" in ''|trim|format) ;; *) echo "There are no tests called \"$ONLY\"."; exit 1 ;; esac
 PLUGIN="$(cd "$(dirname "$0")/.." && pwd)/src/usr/local/emhttp/plugins/veracrypt.mount"
 set -- /dev/mapper/vcm-*
 [ ! -e "$1" ] || { echo "There are vcm- devices here already; not touching them."; exit 1; }
@@ -30,6 +30,7 @@ same() { if [ "$1" = "$2" ]; then ok "$3"; else bad "$3"; echo "      expected: 
 mount -t tmpfs tmpfs /run || exit 1
 mkdir -p /run/t/{upper,work,bin,docker,code,vol} /run/udev
 cp -r "$PLUGIN/scripts" "$PLUGIN/include" /run/t/code/
+cp "$PLUGIN/include/actions.php" /run/t/actions.original   # /mnt is covered below
 E=/run/t/code/scripts/vcmount
 sed -i 's/\r$//' "$E"; chmod +x "$E"
 mkdir -p /run/t/samba
@@ -171,6 +172,148 @@ for action in dismount dismount-force dismount-all; do
     [ ! -e /dev/mapper/vcm-slow ] || dmsetup remove vcm-slow
 done
 
+fi
+
+# ---- Formatting a volume without a file system (docs/DESIGN-format.md) ----
+if [ "$ONLY" != trim ]; then
+
+cp /run/t/actions.original /run/t/code/include/actions.php   # an earlier test shortens its time limit
+# Stand-ins: XFS and Btrfs tools are not on every PC, and only note how they were
+# called. With /run/t/<name>.fake, that is run instead. blkid is the real one unless faked.
+mkdir -p /run/t/sbin /run/t/sbinwork
+for tool in mkfs.xfs mkfs.btrfs; do
+    printf '#!/bin/bash\necho "%s $*" >> /run/t/mkfs.log\n[ ! -e /run/t/%s.fake ] || . /run/t/%s.fake\nexit 0\n' $tool $tool $tool > /run/t/sbin/$tool
+done
+cp "$(readlink -f "$(command -v blkid)")" /run/t/blkid.real
+printf '#!/bin/bash\n[ ! -e /run/t/blkid.fake ] || . /run/t/blkid.fake\nexec /run/t/blkid.real "$@"\n' > /run/t/sbin/blkid
+chmod +x /run/t/sbin/*
+mount -t overlay overlay -o lowerdir=/usr/sbin,upperdir=/run/t/sbin,workdir=/run/t/sbinwork /usr/sbin || exit 1
+touch /run/t/opens
+
+new=/mnt/user/data/new.hc
+echo '{"volumes":[{"name":"new","file":"'$new'"}]}' > "$VCMOUNT_CONFIG"
+noise() { rm -f "$new"; head -c "$1" /dev/urandom > "$new"; }
+# The loop devices of earlier unlocks go first: the stand-in leaves them behind.
+free_loops() { local l; for l in $(cat /run/t/loops 2> /dev/null); do losetup -d "$l" 2> /dev/null; done; rm -f /run/t/loops; }
+open_new() { free_loops; "$E" mount new --json "$@" < /dev/null > /run/t/a; }
+got() { field "$1" < /run/t/a; }
+locked() { [ -e /dev/mapper/vcm-new ] && echo no || echo yes; }
+
+echo "--- format: a volume without a file system"
+noise 64M
+open_new
+same '[false,4,"no_filesystem",66846720]' "$(got '[$a["ok"], $a["code"], $a["details"]["reason"], $a["details"]["size_bytes"]]')" "the answer says so, and how large it is"
+same '[["xfs",false],["btrfs",false],["ext4",true]]' "$(got 'array_map(fn($f) => [$f["type"], $f["fits"]], $a["details"]["formats"])')" "and which file systems fit"
+same yes "$(locked)" "it is locked again"
+truncate -s 0 "$new"; truncate -s 200M "$new"
+open_new
+same '["no_filesystem",[false,true,true]]' "$(got '[$a["details"]["reason"], array_column($a["details"]["formats"], "fits")]')" "one full of zeros counts as empty, too"
+free_loops
+same true "$("$E" mount new < /dev/null 2>&1 | grep -q -- '--format' && echo true)" "over SSH it names the option"
+
+echo "--- format: ext4"
+noise 64M
+before=$(tail -c 256K "$new" | sha256sum)
+open_new --format ext4
+same '[true,0,"ext4","ext4","mounted"]' "$(got '[$a["ok"], $a["code"], $a["formatted"], $a["volume"]["filesystem"], $a["volume"]["state"]]')" "formatted and mounted"
+same '99:100 777' "$(stat -c '%u:%g %a' /mnt/addons/new)" "the top folder is writable for a share"
+echo precious > /mnt/addons/new/file
+"$E" dismount new > /dev/null
+same "$before" "$(tail -c 256K "$new" | sha256sum)" "what lies outside the unlocked part is untouched"
+open_new --format ext4
+same '[false,3,"has_filesystem"]' "$(got '[$a["ok"], $a["code"], $a["details"]["reason"]]')" "asked again: refused"
+same yes "$(locked)" "and locked"
+open_new
+same '[true,null,"precious"]' "[$(got '$a["ok"]'),$(got '$a["formatted"]'),\"$(cat /mnt/addons/new/file)\"]" "the file is still there"
+"$E" dismount new > /dev/null
+
+echo "--- format: not if it may be damaged"
+damaged() {   # damaged <what>
+    local sum; sum=$(sha256sum < "$new")
+    open_new
+    same '[4,"not_empty",null]' "$(got '[$a["code"], $a["details"]["reason"], $a["details"]["formats"] ?? null]')" "$1: no offer"
+    open_new --format ext4
+    same '[4,"not_empty"]' "$(got '[$a["code"], $a["details"]["reason"]]')" "$1: refused"
+    same "$sum yes" "$(sha256sum < "$new") $(locked)" "$1: nothing was written, and it is locked"
+}
+dd if=/dev/urandom of="$new" bs=64K count=1 conv=notrunc status=none
+damaged "the start of a file system is overwritten"
+noise 64M
+yes 'some text' | head -c 4096 | dd of="$new" bs=4K seek=$((66846720 * 3 / 4 / 4096)) conv=notrunc status=none
+damaged "something at three quarters"
+noise 64M
+yes 'some text' | head -c 512 | dd of="$new" bs=512 seek=$((66846720 / 512 - 1)) conv=notrunc status=none
+damaged "something in the last sector"
+noise 64M
+echo 'exit 8' > /run/t/blkid.fake
+open_new --format ext4
+same '[4,"unclear"]' "$(got '[$a["code"], $a["details"]["reason"]]')" "contradictory signs: refused"
+echo 'exit 4' > /run/t/blkid.fake
+open_new
+same '[4,"unclear"]' "$(got '[$a["code"], $a["details"]["reason"]]')" "the check fails: not taken for empty"
+rm /run/t/blkid.fake
+
+echo "--- format: refused"
+noise 64M
+sum=$(sha256sum < "$new")
+open_new --read-only
+same '["read_only",null]' "$(got '[$a["details"]["reason"], $a["details"]["formats"] ?? null]')" "read-only: no offer"
+open_new --read-only --format ext4
+same 1 "$(got '$a["code"]')" "read-only and --format"
+open_new --format ntfs
+same 1 "$(got '$a["code"]')" "a file system that is not offered"
+open_new --format xfs
+same '[3,true]' "$(got '[$a["code"], str_contains($a["error"], "too small")]')" "too small for XFS"
+echo '{"volumes":[{"name":"new","file":"'$new'"},{"name":"inner","file":"'$new'","hidden":true}]}' > "$VCMOUNT_CONFIG"
+open_new
+same '["hidden",null]' "$(got '[$a["details"]["reason"], $a["details"]["formats"] ?? null]')" "another volume opens a hidden one in this file: no offer"
+open_new --format ext4
+same '[3,"hidden"]' "$(got '[$a["code"], $a["details"]["reason"]]')" "and refused"
+echo '{"volumes":[{"name":"new","file":"'$new'"}]}' > "$VCMOUNT_CONFIG"
+id=0123456789abcdef0123456789abcdef
+echo "'$E' cancel-unlock --unlock-id $id > /dev/null" > /run/t/blkid.fake
+open_new --format ext4 --unlock-id $id
+same '[2,"Unlocking was cancelled. The volume was locked again."]' "$(got '[$a["code"], $a["error"]]')" "a cancel after the password was accepted, before formatting"
+rm /run/t/blkid.fake
+same "$sum yes" "$(sha256sum < "$new") $(locked)" "none of them wrote anything"
+
+echo "--- format: XFS and Btrfs"
+truncate -s 0 "$new"; truncate -s 400M "$new"
+rm -f /run/t/mkfs.log
+open_new --format xfs
+same '["mkfs.xfs -q -K /dev/mapper/vcm-new"]' "$(php -r 'echo json_encode(file("/run/t/mkfs.log", FILE_IGNORE_NEW_LINES), JSON_UNESCAPED_SLASHES);')" "XFS: not forced, nothing discarded"
+same '[4,"format_failed"]' "$(got '[$a["code"], $a["details"]["reason"]]')" "a tool that made nothing is noticed"
+echo 'echo "no space" >&2; exit 1' > /run/t/mkfs.btrfs.fake; rm /run/t/mkfs.log
+open_new --format btrfs
+same '["mkfs.btrfs -q -K /dev/mapper/vcm-new"]' "$(php -r 'echo json_encode(file("/run/t/mkfs.log", FILE_IGNORE_NEW_LINES), JSON_UNESCAPED_SLASHES);')" "Btrfs: the same"
+same '[4,"format_failed",true,"yes"]' "$(got '[$a["code"], $a["details"]["reason"], str_contains($a["error"], "no space"), "'"$(locked)"'"]')" "a tool that fails: its message, and locked"
+
+echo "--- format: from the page, and without saving"
+noise 64M
+free_loops
+page_mount() { php -r 'require "/run/t/code/include/actions.php"; parse_str($argv[1], $p); echo json_encode(vcm_handle($p, true, "'"$E"'"));' "$1" > /run/t/a; }
+page_mount 'action=mount&name=new&password=x&format=swap'
+same '[false,"That is not a file system the plugin can make."]' "$(got '[$a["ok"], $a["error"]]')" "an unknown file system"
+page_mount 'action=mount&name=new&password=x'
+same '"no_filesystem"' "$(got '$a["details"]["reason"]')" "the page is told"
+free_loops
+page_mount 'action=mount&name=new&password=x&format=ext4'
+same '[true,"ext4"]' "$(got '[$a["ok"], $a["formatted"]]')" "and can have it formatted"
+"$E" dismount new > /dev/null
+noise 64M; free_loops
+page_mount "action=mount-once&name=once&file=$new&password=x&format=ext4"
+same '[true,"ext4",false]' "$(got '[$a["ok"], $a["formatted"], $a["volume"]["saved"]]')" "a file mounted once"
+"$E" dismount once > /dev/null
+free_loops
+rm -f /run/t/opens "$new" /run/t/cryptsetup.log /run/t/mkfs.btrfs.fake
+echo '{"volumes": []}' > "$VCMOUNT_CONFIG"
+umount /usr/sbin
+
+fi
+if [ "$ONLY" = format ]; then
+    echo
+    [ "$fails" = 0 ] && echo "PASS" || echo "FAIL: $fails check(s) failed"
+    [ "$fails" = 0 ]; exit
 fi
 
 # ---- TRIM -----------------------------------------------------------------

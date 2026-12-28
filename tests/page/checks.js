@@ -91,6 +91,49 @@ window.runChecks = async function (only) {
       row('finance').find('input.vcm-mount').trigger('click'); await wait(300);
       ok(f.attr('type') === 'password' && eye.attr('aria-pressed') === 'false', 'it opens hidden');
     },
+    format: async () => {
+      var sent = async () => (await $.getJSON('/log')).filter(x => /^mount/.test(x.action));
+      var none = { ok: false, code: 4, error: 'This volume has no file system yet.', details: { reason: 'no_filesystem', size_bytes: 2e8,
+        formats: [{ type: 'xfs', label: 'XFS', min_bytes: 314572800, fits: false }, { type: 'btrfs', label: 'Btrfs', min_bytes: 134217728, fits: true }, { type: 'ext4', label: 'ext4', min_bytes: 8388608, fits: true }] } };
+      var says = a => mock({ answers: JSON.stringify(a) });
+      var send = async () => { $('#vcm-mount-form').trigger('submit'); await wait(100); await until(() => !$.active && !$('#vcm-mount-submit').prop('disabled')); await wait(100); };
+      var offered = () => $('#vcm-format').is(':visible') && $('#vcm-format-ok').is(':visible') && $('#vcm-mount-submit').val() === 'Format and mount';
+      row('music').find('input.vcm-mount').trigger('click'); await wait(300);
+      ok(!$('#vcm-format').is(':visible') && !$('#vcm-format-ok').is(':visible'), 'an ordinary mount offers no formatting');
+      await says({ 'mount:music': { a: none } });
+      $('#vcm-password').val('x'); await send();
+      ok(offered() && !$('#vcm-mount-error').is(':visible'), 'an empty volume: the dialog offers to format it', $('#vcm-mount-submit').val());
+      ok($('#vcm-format').val() === 'btrfs' && $('#vcm-format option[value=xfs]').prop('disabled') && /needs 300 MB/.test($('#vcm-format option[value=xfs]').text()), 'too small for XFS: the next one is chosen', $('#vcm-format').text());
+      ok($('#vcm-password').val() === '' && !$('#vcm-format-ok').prop('checked'), 'the password is empty and the box not ticked');
+      ok(document.documentElement.scrollWidth <= window.innerWidth && $('.vcm-box')[0].scrollWidth <= $('.vcm-box')[0].clientWidth + 1, 'the dialog fits');
+      var before = (await sent()).length;
+      $('#vcm-password').val('x'); $('#vcm-mount-form').trigger('submit'); await wait(300);
+      ok((await sent()).length === before && /Tick/.test($('#vcm-mount-error').text()), 'without the tick nothing is sent', $('#vcm-mount-error').text());
+      await says({ 'mount:music': { a: { ok: false, code: 2, error: 'Could not unlock: wrong password.' } } });
+      $('#vcm-format').val('ext4'); $('#vcm-format-ok').prop('checked', true); $('#vcm-password').val('y'); await send();
+      ok((await sent()).pop().format === 'ext4', 'the choice is sent');
+      ok(offered() && /wrong password/.test($('#vcm-mount-error').text()), 'a wrong password: try again, the offer stays');
+      await says({ 'mount:music': { a: { ok: false, code: 4, error: 'It is not empty.', details: { reason: 'not_empty' } } } });
+      $('#vcm-password').val('x'); await send();
+      ok(!$('#vcm-format').is(':visible') && $('#vcm-mount-submit').val() === 'Mount' && /not empty/.test($('#vcm-mount-error').text()), 'not empty after all: the offer goes');
+      $('#vcm-cancel').trigger('click'); await wait(100);
+      // Cancel, and another volume: nothing of it is left.
+      await says({ 'mount:music': { a: none } });
+      row('music').find('input.vcm-mount').trigger('click'); await wait(300); $('#vcm-password').val('x'); await send();
+      $('#vcm-cancel').trigger('click'); await wait(100); await says({});
+      row('videos').find('input.vcm-mount').trigger('click'); await wait(300);
+      ok(!$('#vcm-format').is(':visible') && $('#vcm-mount-submit').val() === 'Mount', 'the next volume starts afresh');
+      $('#vcm-password').val('x'); $('#vcm-mount-form').trigger('submit'); await until(() => $('#vcm-modal').prop('hidden'));
+      ok((await sent()).pop().format === undefined, 'and is not formatted');
+      // A file mounted once: what was chosen cannot be changed any more.
+      await says({ 'mount-once': { a: none } });
+      $('#vcm-once').trigger('click'); await wait(300);
+      $('#vcm-file').val('/mnt/user/vault/new.hc'); $('#vcm-name').val('new'); $('#vcm-password').val('x'); await send();
+      ok(offered() && $('#vcm-file').prop('disabled') && $('#vcm-hidden').prop('disabled') && $('#vcm-file').val() === '/mnt/user/vault/new.hc', 'mounted once: the file stays and is fixed');
+      $('#vcm-cancel').trigger('click'); await wait(100); $('#vcm-once').trigger('click'); await wait(300);
+      ok(!$('#vcm-file').prop('disabled') && $('#vcm-file').val() === '', 'opened again: it can be chosen');
+      $('#vcm-cancel').trigger('click'); await wait(100);
+    },
     editnote: async () => {
       row('finance').find('input.vcm-edit').trigger('click'); await wait(500);
       ok(!$('#e-mounted-note').is(':visible') && !/For a mounted volume/.test($('#vcm-edit').find('p:visible').text()), 'locked volume: no note about mounted ones');
