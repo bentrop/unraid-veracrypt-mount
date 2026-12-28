@@ -1087,3 +1087,11 @@ Not yet reviewed by a second pair of eyes; to be covered by the next external au
 - **`vcm_run()`** has a new switch for the three dismount actions only: at the time limit
   the engine is left running instead of being ended. These actions carry no password or
   PIM. A mount is still ended at the limit, as before.
+
+## 18. Formatting an empty volume (2026.12.28)
+
+Reviewed after the release (`docs/AUDIT-2026-12-28b.md`, point 3): the password is entered a
+second time and takes the same way as for a mount, standard input only; it is emptied when the
+offer appears, before each request and when the dialog closes. The file system is one of three
+fixed words, checked in the page's action and again in the engine, and never passes a shell. No
+findings.

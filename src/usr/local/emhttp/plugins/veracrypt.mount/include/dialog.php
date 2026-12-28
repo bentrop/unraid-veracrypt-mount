@@ -97,7 +97,7 @@ $vcm_display = $GLOBALS['display'] ?? [];
        page is open over HTTP. <a id="vcm-https-link" href="#">Open it over HTTPS</a>, or unlock over SSH with
        <code>vcmount</code>.</p>
     <p id="vcm-pim-warn" class="vcm-warning" hidden>This PIM is very large, so unlocking takes much longer than
-       usual. It is stopped after 3 minutes. Check the PIM, or click <b>Mount anyway</b>.</p>
+       usual. It is stopped after 3 minutes. Check the PIM, or click <b id="vcm-pim-anyway">Mount anyway</b>.</p>
     <p id="vcm-mount-error" class="vcm-error" hidden></p>
     <!-- Shown while unlocking: checking a password is slow on purpose. -->
     <div id="vcm-progress" class="vcm-progress" hidden>

@@ -264,6 +264,12 @@ open_new --format ntfs
 same 1 "$(got '$a["code"]')" "a file system that is not offered"
 open_new --format xfs
 same '[3,true]' "$(got '[$a["code"], str_contains($a["error"], "too small")]')" "too small for XFS"
+noise 4M; small=$(sha256sum < "$new")
+open_new
+same '["too_small",null,"yes"]' "$(got '[$a["details"]["reason"], $a["details"]["formats"] ?? null, "'"$(locked)"'"]')" "too small for any: no offer"
+open_new --format ext4
+same "true $small yes" "$(got '$a["code"] !== 0') $(sha256sum < "$new") $(locked)" "too small for any: refused, and nothing written"
+noise 64M; sum=$(sha256sum < "$new")
 echo '{"volumes":[{"name":"new","file":"'$new'"},{"name":"inner","file":"'$new'","hidden":true}]}' > "$VCMOUNT_CONFIG"
 open_new
 same '["hidden",null]' "$(got '[$a["details"]["reason"], $a["details"]["formats"] ?? null]')" "another volume opens a hidden one in this file: no offer"
@@ -276,6 +282,15 @@ open_new --format ext4 --unlock-id $id
 same '[2,"Unlocking was cancelled. The volume was locked again."]' "$(got '[$a["code"], $a["error"]]')" "a cancel after the password was accepted, before formatting"
 rm /run/t/blkid.fake
 same "$sum yes" "$(sha256sum < "$new") $(locked)" "none of them wrote anything"
+
+echo "--- format: a hidden volume itself"
+echo '{"volumes":[{"name":"new","file":"'$new'","hidden":true}]}' > "$VCMOUNT_CONFIG"
+rm -f /run/t/cryptsetup.log
+open_new --format ext4
+same '[true,"ext4"]' "$(got '[$a["ok"], $a["formatted"]]')" "it may be formatted"
+same true "$(grep '^tcryptOpen ' /run/t/cryptsetup.log | grep -q -- '--tcrypt-hidden' && echo true)" "and it is the hidden one that was opened"
+"$E" dismount new > /dev/null
+echo '{"volumes":[{"name":"new","file":"'$new'"}]}' > "$VCMOUNT_CONFIG"
 
 echo "--- format: XFS and Btrfs"
 truncate -s 0 "$new"; truncate -s 400M "$new"

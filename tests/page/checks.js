@@ -132,6 +132,56 @@ window.runChecks = async function (only) {
       ok(offered() && $('#vcm-file').prop('disabled') && $('#vcm-hidden').prop('disabled') && $('#vcm-file').val() === '/mnt/user/vault/new.hc', 'mounted once: the file stays and is fixed');
       $('#vcm-cancel').trigger('click'); await wait(100); $('#vcm-once').trigger('click'); await wait(300);
       ok(!$('#vcm-file').prop('disabled') && $('#vcm-file').val() === '', 'opened again: it can be chosen');
+      // Its keyfiles are fixed, too (audit 2026-12-28b L2).
+      var links = () => $('#vcm-keyfiles .vcm-keyfile-remove:visible').length + ' ' + $('#vcm-keyfile-add').is(':visible');
+      $('#vcm-file').val('/mnt/user/vault/new.hc'); $('#vcm-name').val('new'); $('#vcm-password').val('x');
+      $('#vcm-use-keyfiles').prop('checked', true).trigger('change'); await wait(50);
+      $('#vcm-keyfiles .e-keyfile').first().val('/mnt/user/vault/k0'); $('#vcm-keyfile-add').trigger('click');
+      $('#vcm-keyfiles .e-keyfile').last().val('/mnt/user/vault/k1');
+      ok(links() === '2 true', 'two keyfiles can be removed and more added', links());
+      await send();
+      ok(offered() && links() === '0 false' && $('#vcm-keyfiles .e-keyfile:disabled').length === 2, 'while formatting is offered, they cannot', links());
+      await says({ 'mount-once': { a: { ok: false, code: 4, error: 'It is not empty.', details: { reason: 'not_empty' } } } });
+      $('#vcm-format-ok').prop('checked', true); $('#vcm-password').val('x'); await send();
+      ok(links() === '2 true' && !$('#vcm-keyfiles .e-keyfile:disabled').length, 'the offer is gone: they can again', links());
+      $('#vcm-cancel').trigger('click'); await wait(100);
+    },
+    // The button and the texts say "Format" as long as that is what happens (audit 2026-12-28b L1).
+    formatwords: async () => {
+      var none = { ok: false, code: 4, error: 'x', details: { reason: 'no_filesystem', size_bytes: 4e8, formats: [{ type: 'xfs', label: 'XFS', min_bytes: 314572800, fits: true }] } };
+      var button = () => $('#vcm-mount-submit').val();
+      var submit = pim => { $('#vcm-password').val('x'); $('#vcm-pim').val(pim); $('#vcm-mount-form').trigger('submit'); };
+      var warns = b => $('#vcm-pim-warn').is(':visible') && button() === b && $('#vcm-pim-warn').text().indexOf('click ' + b + '.') > 0;
+      var said = async re => { await until(() => re.test($('#vcm-mount-error').text()), 8000); return re.test($('#vcm-mount-error').text()); };
+      row('finance').find('input.vcm-mount').trigger('click'); await wait(300);
+      submit('739184'); await wait(100);
+      ok(warns('Mount anyway'), 'a very large PIM: "Mount anyway"', button());
+      $('#vcm-pim').val('739').trigger('input');
+      ok(button() === 'Mount', 'corrected: "Mount"', button());
+      await mock({ answers: JSON.stringify({ 'mount:finance': { a: none } }) });
+      submit('5'); await until(() => $('#vcm-format').is(':visible')); await wait(100);
+      $('#vcm-format-ok').prop('checked', true); submit('739184'); await wait(100);
+      ok(warns('Format and mount anyway'), 'the same with formatting: "Format and mount anyway"', button());
+      ok($('.vcm-box')[0].scrollWidth <= $('.vcm-box')[0].clientWidth + 1, 'the dialog fits');
+      $('#vcm-pim').val('739').trigger('input');
+      ok(button() === 'Format and mount', 'corrected: "Format and mount"', button());
+      await mock({ busy: Date.now() / 1000 + 1.5, answers: JSON.stringify({ 'mount:finance': { a: { ok: false, code: 6, error: 'busy' } } }) });
+      submit('5');
+      ok(await said(/has finished\. Enter the password and click Format and mount\./), 'after another action: the same button is named', $('#vcm-mount-error').text());
+      $('#vcm-stop-other').trigger('click');
+      ok(await said(/was stopped\. Enter the password and click Format and mount\./), 'after stopping another unlock, too', $('#vcm-mount-error').text());
+      $('#vcm-cancel').trigger('click'); await wait(100);
+      row('finance').find('input.vcm-mount').trigger('click'); await wait(300); submit('739184'); await wait(100);
+      ok(warns('Mount anyway'), 'the next mount says "Mount anyway" again', button());
+      $('#vcm-cancel').trigger('click'); await wait(100);
+      // Mount all: Skip during the offer.
+      $('#vcm-mount-all').trigger('click'); await wait(300);
+      var first = $('#vcm-mount-title').text();
+      await mock({ answers: JSON.stringify({ mount: { a: none } }) });
+      submit('5'); await until(() => $('#vcm-format').is(':visible')); await wait(100);
+      ok($('#vcm-format').is(':visible'), 'Mount all: formatting is offered', $('#vcm-mount-error').text());
+      $('#vcm-format-ok').prop('checked', true); $('#vcm-skip').trigger('click'); await wait(300);
+      ok($('#vcm-mount-title').text() !== first && !$('#vcm-format').is(':visible') && !$('#vcm-format-ok').prop('checked') && button() === 'Mount', 'after Skip nothing of it is left', button());
       $('#vcm-cancel').trigger('click'); await wait(100);
     },
     editnote: async () => {

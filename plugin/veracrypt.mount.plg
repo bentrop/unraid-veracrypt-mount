@@ -2,8 +2,8 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "veracrypt.mount">
 <!ENTITY author    "csb">
-<!ENTITY version   "2026.12.28">
-<!ENTITY sha256    "df0c282aa1a73d332ab1ab3ebd839d4427bf30a2f2405c753e22e0f91f47bf42">
+<!ENTITY version   "2026.12.28a">
+<!ENTITY sha256    "8e0bc8362b56517bb9562cbd4d97a6750a46db4707390c2e173c64b16cda721e">
 <!ENTITY launch    "Settings/VeraCryptMount">
 <!ENTITY gitURL    "https://github.com/bentrop/unraid-veracrypt-mount">
 <!ENTITY pluginURL "https://raw.githubusercontent.com/bentrop/unraid-veracrypt-mount/main/plugin/&name;.plg">
@@ -22,6 +22,11 @@ removepkg, so every file it brings is also taken away again.
 
 <CHANGES>
 ##VeraCrypt Mount
+
+###2026.12.28a
+- Fixed: while formatting is offered, the button always says that it formats, also after the warning about a very large PIM. Before, it could say only "Mount". The box "Erase and format this volume" had to be ticked in any case.
+- Fixed: with "Mount a file once", keyfiles can no longer be added or removed while formatting is offered.
+- The formatting of 2026.12.28 was audited afterwards: no serious findings (docs/AUDIT-2026-12-28b.md on GitHub).
 
 ###2026.12.28
 - New: a volume without a file system can be formatted with XFS, Btrfs or ext4 when you mount it. VeraCrypt on Windows cannot make these: create the volume there with the file system "None". Only a volume that looks empty is formatted; one that may be damaged is refused.

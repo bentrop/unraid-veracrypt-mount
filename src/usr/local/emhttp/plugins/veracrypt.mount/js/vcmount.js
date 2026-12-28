@@ -1207,7 +1207,7 @@
                         if (s.ok && s.volume && s.volume.state === 'mounted') {
                             mounted(s);
                         } else {
-                            dialogError('The other action has finished. Enter the password and click Mount.');
+                            dialogError('The other action has finished. Enter the password and click ' + submitLabel() + '.');
                         }
                     });
                 });
@@ -1260,7 +1260,7 @@
                     if (b.ok && b.busy && ++tries < 10) { setTimeout(poll, 500); return; }
                     $('#vcm-stop-other').prop('hidden', true);
                     dialogError(b.ok && !b.busy
-                        ? 'The other unlock was stopped. Enter the password and click Mount.'
+                        ? 'The other unlock was stopped. Enter the password and click ' + submitLabel() + '.'
                         : 'The other action is still running. Please try again in a moment.');
                 });
             })();
@@ -1289,7 +1289,7 @@
         // Its warning covers what these two say.
         $('#vcm-once-note, #vcm-hidden-warn').prop('hidden', true);
         $(ONCE_FIELDS).prop('disabled', true);
-        $('#vcm-keyfile-add').prop('hidden', true);
+        $('#vcm-keyfile-add, #vcm-keyfiles .vcm-keyfile-remove').prop('hidden', true);
         $('#vcm-mount-submit').val(submitLabel());
         $('#vcm-password').trigger('focus');
     }
@@ -1301,7 +1301,7 @@
         $('#vcm-format').empty();
         $('#vcm-format-ok').prop('checked', false);
         $(ONCE_FIELDS).prop('disabled', false);
-        $('#vcm-keyfile-add').prop('hidden', false);
+        keyfileRows('#vcm-keyfiles');   // its links to add and remove
     }
 
     function submitLabel() {
@@ -1529,7 +1529,8 @@
             pimWarned = true;
             $('#vcm-mount-error').prop('hidden', true);
             $('#vcm-pim-warn').prop('hidden', false);
-            $('#vcm-mount-submit').val('Mount anyway');
+            $('#vcm-mount-submit').val(submitLabel() + ' anyway');
+            $('#vcm-pim-anyway').text(submitLabel() + ' anyway');
             pim = null;
             return;
         }
@@ -2457,7 +2458,7 @@
             if (!pimWarned) { return; }
             pimWarned = false;
             $('#vcm-pim-warn').prop('hidden', true);
-            $('#vcm-mount-submit').val('Mount');
+            $('#vcm-mount-submit').val(submitLabel());
         });
         $('#vcm-http-warning').prop('hidden', !overHttp);
 
